@@ -101,6 +101,7 @@ class EncoderKwargs(TypedDict, total=False):
 
   encoder_images: Any
   encoder_image_masks: Any
+  encoder_image_position_ids: Any
   encoder_videos: Any
   encoder_video_masks: Any
   encoder_video_grid_thw: Any
@@ -282,6 +283,9 @@ def loss_fn(model, config, data, dropout_rng, params, sparsity_state=None, is_tr
         "encoder_images": encoder_images,
         "encoder_image_masks": encoder_image_masks,
     }
+    # Only Gemma 4 takes image positions, so they are passed only when the batch has them.
+    if config.use_multimodal and "image_position_ids" in data:
+      encoder_kwargs["encoder_image_position_ids"] = data["image_position_ids"]
 
   # Per-dataset (per mixture component) accumulators; filled in the loss branch below (train only).
   xent_sum_by_ds = None
