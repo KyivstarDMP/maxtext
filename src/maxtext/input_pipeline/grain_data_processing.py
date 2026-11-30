@@ -14,14 +14,20 @@
 
 """Input pipeline using Grain."""
 
-import math
-import glob
-import re
-from pathlib import Path
-import functools
-import ml_collections
+from collections.abc import Sequence
 from concurrent import futures
+import dataclasses
+import functools
+import glob
+import itertools
 import json
+import math
+from pathlib import Path
+import re
+import sys
+import zlib
+
+import ml_collections
 
 import jax
 import numpy as np
@@ -36,6 +42,7 @@ from maxtext.input_pipeline import dpo_utils
 from maxtext.input_pipeline import instruction_data_processing
 from maxtext.input_pipeline import multihost_dataloading
 from maxtext.input_pipeline._mmap_datasource import MMapDatasetConfig, get_mmap_dataset, get_mmap_npy_dataset
+from maxtext.multimodal import processor as mm_processor
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
@@ -90,7 +97,7 @@ def find_data_files(data_file_pattern, hf_access_token=None):
     data_files = [f"hf://{f}" for f in fs.glob(stripped_pattern)]
   else:
     # Local files
-    data_files = glob.glob(str(Path(data_file_pattern).expanduser().resolve()))
+    data_files = sorted(glob.glob(str(Path(data_file_pattern).expanduser().resolve())))
   if not data_files:
     if data_file_pattern.startswith("hf://") and "/**/*.parquet" in data_file_pattern:
       raise FileNotFoundError(
@@ -100,6 +107,132 @@ def find_data_files(data_file_pattern, hf_access_token=None):
     raise FileNotFoundError(f"No files found matching pattern: {data_file_pattern}")
   max_logging.log(f"Found {len(data_files)} files for train/eval with grain")
   return data_files
+
+
+@dataclasses.dataclass(frozen=True)
+class _FileInstruction:
+  """Shard record range matching `ArrayRecordDataSource.FileInstruction`."""
+
+  filename: str
+  skip: int
+  take: int
+  examples_in_shard: int
+
+
+def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
+  """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
+  if mixture_config_path:
+    with open(mixture_config_path, "r", encoding="utf-8") as f:
+      mixture_config = json.load(f)
+    names = list(mixture_config.keys())
+    patterns = [component["path"] for component in mixture_config.values()]
+    weights = [float(component["weight"]) for component in mixture_config.values()]
+  elif data_file_pattern and ";" in data_file_pattern:
+    entries = [entry.split(",") for entry in data_file_pattern.split(";")]
+    if any(len(entry) != 2 for entry in entries):
+      raise ValueError(f"Expected pattern and weight pairs separated by commas, got: {data_file_pattern}")
+    patterns, raw_weights = zip(*entries, strict=True)
+    names = None
+    weights = [float(weight) for weight in raw_weights]
+  else:
+    return None, [data_file_pattern] if data_file_pattern else [], None
+
+  if not weights or any(w <= 0 for w in weights):
+    raise ValueError(f"All ArrayRecord mixture weights must be > 0, got: {weights}")
+  return names, patterns, weights
+
+
+_ARRAYRECORD_RECORD_COUNTS: dict[str, int] = {}
+
+
+@functools.cache
+def _find_arrayrecord_files(pattern: str, hf_access_token: str | None = None) -> tuple[str, ...]:
+  """Lists ArrayRecord files matching `pattern` once per host process."""
+  return tuple(sorted(find_data_files(pattern, hf_access_token=hf_access_token)))
+
+
+def _count_arrayrecord_file(filename: str) -> int:
+  """Counts records in a single ArrayRecord shard once per host process."""
+  count = _ARRAYRECORD_RECORD_COUNTS.get(filename)
+  if count is None:
+    count = len(grain.ArrayRecordDataSource(filename))
+    _ARRAYRECORD_RECORD_COUNTS[filename] = count
+  return count
+
+
+def _clear_arrayrecord_metadata_cache() -> None:
+  """Clears process-local ArrayRecord file list and record count caches."""
+  _find_arrayrecord_files.cache_clear()
+  _ARRAYRECORD_RECORD_COUNTS.clear()
+
+
+class _ColocatedArrayRecordDatasetLoader:
+  """Resolves ArrayRecord `FileInstruction`s across colocated hosts."""
+
+  def __init__(
+      self,
+      get_ds_fn,
+      data_file_pattern: str | None,
+      mixture_config_path: str | None = None,
+      hf_access_token: str | None = None,
+      max_workers: int = 1,
+  ):
+    self._get_ds_fn = get_ds_fn
+    self._data_file_pattern = data_file_pattern
+    self._mixture_config_path = mixture_config_path
+    self._hf_access_token = hf_access_token
+    self._max_workers = max_workers
+    self._files_per_pattern: dict[str, tuple[str, ...]] | None = None
+    self._unique_files: tuple[str, ...] = ()
+    self._file_instructions: dict[str, tuple[_FileInstruction, ...]] | None = None
+
+  def count_local_shards(self, shard_index: int, shard_count: int) -> tuple[int, int, int, list[int]]:
+    """Lists pattern files locally and counts this host's shard slice."""
+    _, patterns, _ = _parse_arrayrecord_patterns(self._data_file_pattern, self._mixture_config_path)
+    unique_patterns = list(dict.fromkeys(patterns))
+    if not unique_patterns:
+      self._files_per_pattern = {}
+      self._unique_files = ()
+      return 0, 0, 0, []
+    with futures.ThreadPoolExecutor(max_workers=self._max_workers) as executor:
+      self._files_per_pattern = dict(
+          zip(
+              unique_patterns,
+              executor.map(
+                  functools.partial(_find_arrayrecord_files, hf_access_token=self._hf_access_token),
+                  unique_patterns,
+              ),
+          )
+      )
+      self._unique_files = tuple(sorted(set(itertools.chain.from_iterable(self._files_per_pattern.values()))))
+      local_files = self._unique_files[shard_index::shard_count]
+      local_counts = list(executor.map(_count_arrayrecord_file, local_files)) if local_files else []
+    digest_payload = "\1".join(f"{pattern}\0" + "\0".join(files) for pattern, files in self._files_per_pattern.items())
+    files_digest = zlib.crc32(digest_payload.encode("utf-8"))
+    return len(self._unique_files), len(unique_patterns), files_digest, local_counts
+
+  def set_shard_counts(self, counts: Sequence[int]) -> None:
+    """Builds per-pattern `_FileInstruction`s from combined shard counts."""
+    if self._files_per_pattern is None:
+      raise RuntimeError("count_local_shards must be called before set_shard_counts.")
+    if len(counts) != len(self._unique_files):
+      raise ValueError(f"Expected {len(self._unique_files)} shard counts, got {len(counts)}.")
+    if not self._files_per_pattern:
+      self._file_instructions = None
+      return
+    _ARRAYRECORD_RECORD_COUNTS.update((filename, int(count)) for filename, count in zip(self._unique_files, counts))
+    instruction_by_file = {
+        filename: _FileInstruction(filename, 0, int(count), int(count))
+        for filename, count in zip(self._unique_files, counts)
+    }
+    self._file_instructions = {
+        pattern: tuple(instruction_by_file[filename] for filename in files)
+        for pattern, files in self._files_per_pattern.items()
+    }
+
+  def __call__(self, **kwargs):
+    """Invokes the wrapped dataset function with resolved file instructions."""
+    return self._get_ds_fn(file_instructions=self._file_instructions, **kwargs)
 
 
 def _apply_mapdataset_transforms(
@@ -134,10 +267,62 @@ def _apply_mapdataset_transforms(
   return dataset
 
 
-def _build_dataset_config(config, num_samples=None, seed=1234, split_ratio=None, split_index=0):
-  """Build the configuration used by the Megatron-compatible data sources."""
+def _mix_iter_datasets(
+    dataset_list,
+    weights,
+    names,
+    shuffle,
+    shuffle_seed,
+    num_epoch,
+    dataloading_host_index,
+    dataloading_host_count,
+    grain_num_threads,
+    grain_prefetch_buffer_size,
+):
+  """Transforms and mixes component MapDatasets with ``IterDataset.mix`` using budgeted ReadOptions.
+
+  ``grain_num_threads`` and ``grain_prefetch_buffer_size`` are partitioned across mixture components by normalized
+  weight (using ``math.ceil`` so positive budgets allocate at least one reader thread and prefetch slot per component,
+  capping ``num_threads`` at ``prefetch_buffer_size``, and preserving ``0`` when prefetching is disabled).
+  """
+  total_weight = sum(weights)
+  normalized_weights = [weight / total_weight for weight in weights]
+
+  transformed = []
+  for ds, w in zip(dataset_list, normalized_weights):
+    comp_buffer = math.ceil(round(grain_prefetch_buffer_size * w, 9))
+    comp_threads = min(math.ceil(round(grain_num_threads * w, 9)), comp_buffer)
+    transformed.append(
+        _apply_mapdataset_transforms(
+            ds,
+            shuffle,
+            shuffle_seed,
+            num_epoch,
+            dataloading_host_index,
+            dataloading_host_count,
+            comp_threads,
+            comp_buffer,
+        )
+    )
+
+  # Use IterDataset.mix instead of MapDataset.mix in order to have per-mixture component checkpoints
+  # for supporting changing the mixture after checkpointing.
+  if names is not None:
+    datasets_dict = dict(zip(names, transformed))
+    weights_dict = dict(zip(names, normalized_weights))
+    return grain.IterDataset.mix(datasets_dict, weights_dict)
+  return grain.IterDataset.mix(transformed, normalized_weights)
+
+
+def _build_dataset_config(config, num_samples=None, seed=1234, split_ratio=None, split_index=0, batch_size=None):
+  """Build the configuration used by the Megatron-compatible data sources.
+
+  `batch_size` is the replica's global batch per step; with several data replicas per process it sets the blend
+  window (the step batch of all replicas) that keeps each replica's share of an mmap_npy blend mixed.
+  """
   if config.grain_file_type not in ("mmap", "mmap_npy"):
     return None
+  _, num_replicas = input_pipeline_utils.get_data_replica(config)
   return MMapDatasetConfig(
       max_target_length=config.max_target_length,
       eod_id=config.mmap_eod_id,
@@ -148,6 +333,7 @@ def _build_dataset_config(config, num_samples=None, seed=1234, split_ratio=None,
       seed=seed,
       split_ratio=split_ratio,
       split_index=split_index,
+      blend_shard_window=batch_size * num_replicas if batch_size and num_replicas > 1 else None,
   )
 
 
@@ -194,6 +380,7 @@ def get_datasets(
     dataset_config=None,
     split="train",
     grain_index_storage_option=None,
+    file_instructions=None,
 ):
   """Load a Grain dataset for the selected ``grain_file_type``."""
   if stamp_dataset_id and data_file_type != "arrayrecord":
@@ -201,80 +388,43 @@ def get_datasets(
   if data_file_type == "arrayrecord":
     # Helper function to find files, create data source, and wrap in MapDataset
     def create_dataset_from_pattern(pattern):
-      files = find_data_files(pattern, hf_access_token=hf_access_token)
+      files = (
+          file_instructions[pattern]
+          if file_instructions is not None
+          else find_data_files(pattern, hf_access_token=hf_access_token)
+      )
       reader_options = (
           {"index_storage_option": grain_index_storage_option} if grain_index_storage_option is not None else None
       )
       source = grain.ArrayRecordDataSource(files, reader_options=reader_options)
       return grain.MapDataset.source(source)
 
-    # Handle mixture config with named datasets, allows flexibility in recovering checkpoints
-    if mixture_config_path:
-      with open(mixture_config_path, "r", encoding="utf-8") as f:
-        mixture_config = json.load(f)
+    names, patterns, weights = _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path)
+    # Handle weighted mixtures (named via mixture_config_path or unnamed ';'-separated patterns)
+    if weights is not None:
+      # Parallelize file finding (globbing), data source creation, and dataset wrapping.
+      # File finding and source creation are I/O-bound operations that release the GIL.
+      with futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers) as executor:
+        dataset_list = list(executor.map(create_dataset_from_pattern, patterns))
 
-      paths = [config["path"] for config in mixture_config.values()]
-      weights = [float(config["weight"]) for config in mixture_config.values()]
+      if stamp_dataset_id:
+        dataset_list = [ds.map(_StampDatasetId(idx + 1)) for idx, ds in enumerate(dataset_list)]
 
-      executor = futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers)
-      dataset_list = list(executor.map(create_dataset_from_pattern, paths))
-      executor.shutdown(wait=True)
-
-      datasets_dict = dict(zip(mixture_config.keys(), dataset_list))
-
-      for idx, (name, ds) in enumerate(datasets_dict.items()):
-        if stamp_dataset_id:
-          ds = ds.map(_StampDatasetId(idx + 1))
-        datasets_dict[name] = _apply_mapdataset_transforms(
-            ds,
-            shuffle,
-            shuffle_seed,
-            num_epoch,
-            dataloading_host_index,
-            dataloading_host_count,
-            grain_num_threads,
-            grain_prefetch_buffer_size,
-        )
-
-      # Normalize weights
-      total_weight = sum(weights)
-      weights_dict = {name: weight / total_weight for name, weight in zip(mixture_config.keys(), weights)}
-
-      dataset = grain.IterDataset.mix(datasets_dict, weights_dict)
-      return dataset
-    elif ";" in data_file_pattern:
-      data_file_patterns, weights = zip(*[pattern.split(",") for pattern in data_file_pattern.split(";")])
-      assert len(data_file_patterns) == len(weights), "Number of data file patterns and weights must match"
-      weights = [float(weight) for weight in weights]
-      weights = [round(weight / sum(weights), 4) for weight in weights]
-
-      # Parallelize file finding (globbing), data source creation, and dataset wrapping
-      # File finding and source creation are I/O-bound operations that release the GIL
-      executor = futures.ThreadPoolExecutor(max_workers=grain_data_source_max_workers)
-      dataset_list = list(executor.map(create_dataset_from_pattern, data_file_patterns))
-      executor.shutdown(wait=True)
-
-      # Apply shuffle, repeat, sharding, and conversion to IterDataset to each dataset before mixing
-      for d, _ in enumerate(dataset_list):
-        if stamp_dataset_id:
-          dataset_list[d] = dataset_list[d].map(_StampDatasetId(d + 1))
-        dataset_list[d] = _apply_mapdataset_transforms(
-            dataset_list[d],
-            shuffle,
-            shuffle_seed,
-            num_epoch,
-            dataloading_host_index,
-            dataloading_host_count,
-            grain_num_threads,
-            grain_prefetch_buffer_size,
-        )
-      # Use IterDataset.mix instead of MapDataset.mix in order to have per-mixture component checkpoints
-      # for supporting changing the mixture after checkpointing
-      dataset = grain.IterDataset.mix(dataset_list, weights)
-      return dataset
+      return _mix_iter_datasets(
+          dataset_list,
+          weights,
+          names,
+          shuffle,
+          shuffle_seed,
+          num_epoch,
+          dataloading_host_index,
+          dataloading_host_count,
+          grain_num_threads,
+          grain_prefetch_buffer_size,
+      )
     else:
       # Single pattern case - no need for parallelization
-      dataset = create_dataset_from_pattern(data_file_pattern)
+      dataset = create_dataset_from_pattern(patterns[0] if patterns else data_file_pattern)
       if stamp_dataset_id:
         dataset = dataset.map(_StampDatasetId(1))
       dataset = _apply_mapdataset_transforms(
@@ -365,6 +515,7 @@ def get_datasets(
         seed=dataset_config.seed,
         split=dataset_config.split_ratio,
         split_index=dataset_config.split_index,
+        blend_shard_window=dataset_config.blend_shard_window,
     )
   else:
     raise ValueError(
@@ -562,6 +713,7 @@ def _format_chat_template_grain(
     sft_enable_thinking_column="",
     return_segment_ids=True,
     sft_preserve_thinking="auto",
+    model_name=None,
 ):
   """Grain-compatible mapping function to format raw columns into conversational messages."""
   tools_column_name = data_processing_utils.TOOLS_COLUMN if data_processing_utils.TOOLS_COLUMN in data_columns else None
@@ -596,11 +748,14 @@ def _format_chat_template_grain(
     )
   else:
     valid_messages = all(
-        hasattr(message, "__contains__") and "role" in message and "content" in message for message in messages
+        hasattr(message, "__contains__")
+        and "role" in message
+        and any(key in message for key in ("content", "tool_calls", "reasoning_content", "content_blocks"))
+        for message in messages
     )
   assert valid_messages, (
-      "SFT requires conversational message mappings with role/content; assistant-mask mode also "
-      f"accepts assistant tool-call messages with omitted content. Got: {messages}"
+      "SFT requires conversational message mappings with role and content/tool_calls; assistant-mask mode "
+      f"accepts omitted content only for assistant tool-call messages. Got: {messages}"
   )
 
   # Assign the standardized messages back to the primary column
@@ -610,7 +765,11 @@ def _format_chat_template_grain(
   if chat_template_mode == "assistant_mask":
     formatter = input_pipeline_utils.apply_chat_template_with_assistant_mask
 
-  formatter_kwargs = {} if chat_template_mode == "assistant_mask" else {"return_segment_ids": return_segment_ids}
+  formatter_kwargs = (
+      {}
+      if chat_template_mode == "assistant_mask"
+      else {"return_segment_ids": return_segment_ids, "model_name": model_name}
+  )
   return formatter(
       element,
       tokenizer_model=tokenizer_model,
@@ -743,10 +902,16 @@ def sft_preprocessing_pipeline(
       scalar_bool_columns=scalar_bool_columns,
   )
 
-  tokenizer_model, pad_id = data_processing_utils.get_tokenizer_and_pad_id(config)
+  # Chunks are tokenized one by one and the chat template already emits BOS/EOS, so the tokenizer
+  # must not add them to every chunk (same as the HF SFT path and vision SFT below).
+  tokenizer_model, pad_id = data_processing_utils.get_tokenizer_and_pad_id(config, add_bos=False, add_eos=False)
   base_tokenizer_model = tokenizer_model
 
   tokenizer_model = getattr(tokenizer_model, "tokenizer", tokenizer_model)
+  if input_pipeline_utils.fix_pad_token_if_needed(tokenizer_model):
+    pad_id = tokenizer_model.pad_token_id
+    if hasattr(base_tokenizer_model, "pad_id"):
+      base_tokenizer_model.pad_id = pad_id
 
   primary_columns = [
       column for column in data_columns if column not in (data_processing_utils.TOOLS_COLUMN, thinking_column)
@@ -772,6 +937,7 @@ def sft_preprocessing_pipeline(
           sft_enable_thinking_column=thinking_column,
           return_segment_ids=tokenize,
           sft_preserve_thinking=getattr(config, "sft_preserve_thinking", "auto"),
+          model_name=getattr(config, "model_name", None),
       )
   )
 
@@ -906,6 +1072,16 @@ def vision_sft_preprocessing_pipeline(
   if tokenize:
     dataset = dataset.map(grain_tokenizer.TokenizeAndTrim(text_columns, config.max_target_length, tokenizer_model))
 
+  # Formats that leave BOS to the token ids (Gemma 3) need it added back to the prompt.
+  if mm_processor.reformatted_prompt_needs_bos(config.model_name):
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.prepend_bos,
+            column_name=text_columns[0],
+            bos_id=tokenizer_model.bos_id,
+        )
+    )
+
   dataset = dataset.map(
       functools.partial(
           input_pipeline_utils.prepare_text_for_image_fusion,
@@ -973,24 +1149,87 @@ def _get_pipeline_fn(config):
   return pretrain_preprocessing_pipeline
 
 
-def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, shard_count=None, mp_opts=None):
-  """Applies preprocessing_fn then wraps the result with ElasticIterator.
+class _PaddedBatchMapDataset(grain.MapDataset):
+  """Pads each `logical_batch_size` step with zero-filled elements up to `physical_batch_size`."""
 
-  When shard_index/shard_count are None, defaults to jax.process_index()/jax.process_count().
+  _MUTATES_ELEMENT_SPEC = False
+
+  def __init__(self, parent: grain.MapDataset, logical_batch_size: int, physical_batch_size: int):
+    super().__init__(parent)
+    self._logical_batch_size = logical_batch_size
+    self._physical_batch_size = physical_batch_size
+    self.offset = 0
+    self._pad = None
+
+  def __len__(self) -> int:
+    parent_steps = max(0, (len(self._parent) - self.offset) // self._logical_batch_size)
+    return min(parent_steps, sys.maxsize // self._physical_batch_size) * self._physical_batch_size
+
+  def __getitem__(self, index):
+    if isinstance(index, slice):
+      return self.slice(index)
+    step, rem = divmod(index, self._physical_batch_size)
+    if rem < self._logical_batch_size:
+      return self._parent[self.offset + step * self._logical_batch_size + rem]
+    if self._pad is None:
+      self._pad = jax.tree.map(np.zeros_like, self._parent[0])
+    return jax.tree.map(np.copy, self._pad)
+
+
+class _PaddedElasticIterator(ElasticIterator):
+  """`ElasticIterator` that pads `logical_batch_size` steps up to `physical_batch_size`."""
+
+  def __init__(self, ds: grain.MapDataset, *, logical_batch_size: int, physical_batch_size: int, **kwargs):
+    self._logical_batch_size = logical_batch_size
+    self._padded_ds = _PaddedBatchMapDataset(ds, logical_batch_size, physical_batch_size)
+    super().__init__(self._padded_ds, global_batch_size=physical_batch_size, **kwargs)
+
+  def __iter__(self):  # pylint: disable=non-iterator-returned
+    # OSS Grain 0.2.x returns `_default_iterator` from `__iter__`, which would bypass `get_state`/`set_state`.
+    return self
+
+  def close(self) -> None:
+    for attr in ("base_iterator", "_default_iterator"):
+      if (it := self.__dict__.pop(attr, None)) is not None:
+        it.close()
+
+  def get_state(self) -> dict[str, int]:
+    steps = super().get_state()["global_next_index"] // self._global_batch_size
+    return {"global_next_index": self._padded_ds.offset + steps * self._logical_batch_size}
+
+  def set_state(self, state: dict[str, int]) -> None:
+    steps, self._padded_ds.offset = divmod(state["global_next_index"], self._logical_batch_size)
+    super().set_state({"global_next_index": steps * self._global_batch_size})
+
+
+def _make_elastic_iterator(dataset, config, preprocessing_fn, shard_index=None, shard_count=None, mp_opts=None):
+  """Applies `preprocessing_fn` and wraps the result in `ElasticIterator` (padding to physical batch if needed).
+
+  ElasticIterator gives each shard `global_batch_size // shard_count` rows. The shards of `get_dataloading_shard`
+  cover every data replica, so its global batch is that of all replicas.
   """
   ds = preprocessing_fn(dataset=dataset)
-  return ElasticIterator(
-      ds,
-      global_batch_size=config.global_batch_size_to_load,
-      shard_options=grain.ShardOptions(
+  physical_batch_size = input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load)
+  logical_batch_size = (
+      input_pipeline_utils.get_all_replicas_batch_size(config, config.logical_global_batch_size_to_load)
+      if config.logical_global_batch_size_to_load
+      else physical_batch_size
+  )
+  common_kwargs = {
+      "shard_options": grain.ShardOptions(
           shard_index=shard_index if shard_index is not None else jax.process_index(),
           shard_count=shard_count if shard_count is not None else jax.process_count(),
       ),
-      read_options=grain.ReadOptions(
+      "read_options": grain.ReadOptions(
           num_threads=config.grain_num_threads,
           prefetch_buffer_size=config.grain_prefetch_buffer_size,
       ),
-      multiprocessing_options=mp_opts,
+      "multiprocessing_options": mp_opts,
+  }
+  if logical_batch_size == physical_batch_size:
+    return ElasticIterator(ds, global_batch_size=physical_batch_size, **common_kwargs)
+  return _PaddedElasticIterator(
+      ds, logical_batch_size=logical_batch_size, physical_batch_size=physical_batch_size, **common_kwargs
   )
 
 
@@ -1004,13 +1243,14 @@ def make_grain_train_iterator(
       config.global_batch_size_to_load % global_mesh.size == 0
   ), "Batch size should be divisible by number of global devices."
 
-  if config.per_dataset_metrics and (config.use_multimodal or config.grain_file_type != "arrayrecord"):
+  if getattr(config, "per_dataset_metrics", False) and (config.use_multimodal or config.grain_file_type != "arrayrecord"):
     raise ValueError(
         "Per-dataset metrics currently require the text ArrayRecord pipeline, which stamps source dataset IDs."
     )
   pipeline_fn = _get_pipeline_fn(config)
+  # The mmap_npy index is sharded among every data replica, so it holds the samples of all of them.
   mmap_npy_num_samples = (
-      config.steps * config.global_batch_size_to_load
+      config.steps * input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load)
       if config.grain_file_type == "mmap_npy" and getattr(config, "steps", 0) > 0
       else None
   )
@@ -1020,6 +1260,7 @@ def make_grain_train_iterator(
       seed=config.data_shuffle_seed,
       split_ratio=config.mmap_npy_split or None,
       split_index=0,
+      batch_size=config.global_batch_size_to_load,
   )
 
   grain_train_files = config.grain_train_files
@@ -1056,7 +1297,7 @@ def make_grain_train_iterator(
       mixture_config_path=config.grain_train_mixture_config_path,
       stamp_dataset_id=max_utils.per_dataset_train_metrics_enabled(config),
       elastic=config.grain_use_elastic_iterator,
-      hf_access_token=getattr(config, "hf_access_token", None),
+      hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="train",
   )
@@ -1085,6 +1326,15 @@ def make_grain_train_iterator(
   # While in other cases, get_ds_fn and preprocessing_fn to produce a data iterator and
   # pass to MultiHostDataLoadIterator
   if config.colocated_python_data_input:
+    count_shards = config.grain_file_type == "arrayrecord"
+    if count_shards:
+      get_ds_fn = _ColocatedArrayRecordDatasetLoader(
+          get_ds_fn,
+          grain_train_files,
+          mixture_config_path=config.grain_train_mixture_config_path,
+          hf_access_token=config.hf_access_token,
+          max_workers=config.grain_data_source_max_workers,
+      )
     if config.grain_use_elastic_iterator:
       preprocessing_fn = functools.partial(_make_elastic_iterator, config=config, preprocessing_fn=preprocessing_fn)
 
@@ -1096,14 +1346,16 @@ def make_grain_train_iterator(
         global_shape,
         checkpoint_path=config.checkpoint_dir,
         elastic=config.grain_use_elastic_iterator,
+        count_shards=count_shards,
     )
 
   if 0 < config.expansion_factor_real_data < 1:
     num_dataloader_to_restore = int(1 / config.expansion_factor_real_data)
     train_dataloader_list = []
-    dataloading_host_count = len(process_indices) * num_dataloader_to_restore
     for i in range(num_dataloader_to_restore):
-      dataloading_host_index = len(process_indices) * i + process_indices.index(jax.process_index())
+      dataloading_host_index, dataloading_host_count = input_pipeline_utils.get_dataloading_shard(
+          config, process_indices, shard_offset=i, shards_per_host=num_dataloader_to_restore
+      )
       train_ds = get_ds_fn(
           dataloading_host_index=dataloading_host_index,
           dataloading_host_count=dataloading_host_count,
@@ -1116,8 +1368,7 @@ def make_grain_train_iterator(
     ]
 
   # Default non-colocated, expansion_factor_real_data >=1 path
-  shard_index = process_indices.index(jax.process_index())
-  shard_count = len(process_indices)
+  shard_index, shard_count = input_pipeline_utils.get_dataloading_shard(config, process_indices)
   train_ds = get_ds_fn(
       dataloading_host_index=shard_index,
       dataloading_host_count=shard_count,
@@ -1171,7 +1422,7 @@ def make_grain_eval_iterator(
       config.global_batch_size_to_load_eval % global_mesh.size == 0
   ), "Batch size should be divisible by number of global devices."
 
-  if config.per_dataset_metrics and (config.use_multimodal or config.grain_file_type != "arrayrecord"):
+  if getattr(config, "per_dataset_metrics", False) and (config.use_multimodal or config.grain_file_type != "arrayrecord"):
     raise ValueError(
         "Per-dataset metrics currently require the text ArrayRecord pipeline, which stamps source dataset IDs."
     )
@@ -1183,7 +1434,11 @@ def make_grain_eval_iterator(
       eval_rounds = -(-config.steps // eval_interval)
     else:
       eval_rounds = 1
-    mmap_npy_eval_num_samples = eval_rounds * config.eval_steps * config.global_batch_size_to_load_eval
+    mmap_npy_eval_num_samples = (
+        eval_rounds
+        * config.eval_steps
+        * input_pipeline_utils.get_all_replicas_batch_size(config, config.global_batch_size_to_load_eval)
+    )
 
   dataset_config = _build_dataset_config(
       config,
@@ -1191,6 +1446,7 @@ def make_grain_eval_iterator(
       seed=config.data_shuffle_seed,
       split_ratio=config.mmap_npy_split or None,
       split_index=1 if config.mmap_npy_split else 0,
+      batch_size=config.global_batch_size_to_load_eval,
   )
 
   grain_eval_files = config.grain_eval_files
@@ -1219,7 +1475,7 @@ def make_grain_eval_iterator(
       grain_prefetch_buffer_size=config.grain_prefetch_buffer_size_eval,
       grain_data_source_max_workers=config.grain_data_source_max_workers,
       grain_index_storage_option=getattr(config, "grain_index_storage_option", None),
-      hf_access_token=getattr(config, "hf_access_token", None),
+      hf_access_token=config.hf_access_token,
       dataset_config=dataset_config,
       split="eval",
   )
@@ -1240,8 +1496,6 @@ def make_grain_eval_iterator(
       pipeline_fn,
       **eval_preprocessing_fn_kwargs,
   )
-
-  use_padding = config.generate_padding_batch_eval or force_padding_batch
 
   # Option B (force_padding_batch) is text-only: the zero-data-host template below covers text columns.
   # A multimodal split with an empty host would need image columns too, so fail fast at setup.
@@ -1273,15 +1527,26 @@ def make_grain_eval_iterator(
     }
 
   if not config.colocated_python_data_input:
+    dataloading_host_index, dataloading_host_count = input_pipeline_utils.get_dataloading_shard(config, process_indices)
     eval_ds = get_ds_fn(
-        dataloading_host_index=process_indices.index(jax.process_index()),
-        dataloading_host_count=len(process_indices),
+        dataloading_host_index=dataloading_host_index,
+        dataloading_host_count=dataloading_host_count,
     )
     eval_dataloader = preprocessing_fn(dataset=eval_ds)
+    # Read here, as upstream does: the colocated path below does not use this flag.
+    use_padding = config.generate_padding_batch_eval or force_padding_batch
     return multihost_dataloading.MultiHostDataLoadIterator(
         eval_dataloader, global_mesh, use_padding, padding_batch_template=padding_batch_template
     )
   else:
+    count_shards = config.grain_file_type == "arrayrecord"
+    if count_shards:
+      get_ds_fn = _ColocatedArrayRecordDatasetLoader(
+          get_ds_fn,
+          grain_eval_files,
+          hf_access_token=config.hf_access_token,
+          max_workers=config.grain_data_source_max_workers,
+      )
     global_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
     return multihost_dataloading.RemoteIteratorWrapper(
         get_ds_fn,
@@ -1289,5 +1554,7 @@ def make_grain_eval_iterator(
         global_mesh,
         global_shape,
         checkpoint_path=config.checkpoint_dir,
-        elastic=config.grain_use_elastic_iterator,
+        # The eval pipeline is not wrapped in an ElasticIterator.
+        elastic=False,
+        count_shards=count_shards,
     )

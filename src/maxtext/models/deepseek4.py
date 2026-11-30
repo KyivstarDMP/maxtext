@@ -51,7 +51,8 @@ def _run_deepseek4_layer_remat(
   through xs/ys and is written back. `policy` is the decoder's resolved remat
   policy (None means full remat).
   """
-  graphdef, params, other = nnx.split(layer, nnx.Param, ...)
+  params_filter = nnx.All(nnx.Param, nnx.Not(nnx.LoRAParam))
+  graphdef, params, other = nnx.split(layer, params_filter, ...)
   params_xs = jax.tree.map(lambda x: x[None], params)
   other_xs = jax.tree.map(lambda x: x[None], other)
 
@@ -59,7 +60,7 @@ def _run_deepseek4_layer_remat(
     params_slice, other_slice = xs_slice
     merged_layer = nnx.merge(graphdef, params_slice, other_slice)
     out_y, _ = merged_layer(carry, **layer_kwargs)
-    _, _, new_other = nnx.split(merged_layer, nnx.Param, ...)
+    _, _, new_other = nnx.split(merged_layer, params_filter, ...)
     return out_y, new_other
 
   if prevent_cse is None:
@@ -166,6 +167,7 @@ class DeepSeek4DecoderLayer(deepseek.DeepSeekGenericLayer):
     mlp_lnx, load_balance_loss, moe_bias_updates = self.mlp(
         inputs=inputs,
         input_ids=input_ids,
+        token_mask=kwargs.get("token_mask"),
     )
     return self.with_logical_constraint(mlp_lnx), load_balance_loss, moe_bias_updates
 
@@ -205,6 +207,7 @@ class DeepSeek4DecoderLayer(deepseek.DeepSeekGenericLayer):
         mhc_type=HyperConnectionType.MLP_MOE,
         deterministic=deterministic,
         input_ids=decoder_input_tokens,
+        token_mask=moe.routing_token_mask(self.config, decoder_segment_ids, model_mode),
     )
     load_balance_loss = metadata.get("load_balance_loss", None)
     moe_bias_updates = metadata.get("moe_bias_updates", None)
@@ -279,7 +282,9 @@ class DeepSeek4ScannableBlock(nnx.Module):
     inputs = checkpoint_name(inputs, "decoder_layer_input")
     y = inputs
 
-    if model_mode == "train" and bool(self.config.remat_policy) and self.config.remat_policy != "none":
+    override = getattr(self, "remat_policy_override", None)
+    remat_policy = self.config.remat_policy if override is None else override
+    if model_mode == "train" and bool(remat_policy) and remat_policy != "none":
       call_kwargs = dict(  # pylint: disable=use-dict-literal
           decoder_segment_ids=decoder_segment_ids,
           decoder_positions=decoder_positions,
@@ -291,7 +296,11 @@ class DeepSeek4ScannableBlock(nnx.Module):
           attention_metadata=attention_metadata,
           decoder_input_tokens=decoder_input_tokens,
       )
-      remat_kwargs = {"config": self.config, "policy": self.remat_policy_fn, "prevent_cse": self.prevent_cse_in_remat}
+      if override is None:
+        policy_fn = self.remat_policy_fn
+      else:
+        policy_fn = getattr(self, "scan_safe_remat_policy_fn_override", None)
+      remat_kwargs = {"config": self.config, "policy": policy_fn, "prevent_cse": self.prevent_cse_in_remat}
       y = _run_deepseek4_layer_remat(self.layers_0, y, **remat_kwargs, **call_kwargs)
       y = _run_deepseek4_layer_remat(self.layers_1, y, **remat_kwargs, **call_kwargs)
     else:

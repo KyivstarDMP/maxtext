@@ -17,7 +17,6 @@
 
 import collections
 import contextlib
-import dataclasses
 import importlib
 import os
 import time
@@ -36,6 +35,7 @@ import jax.numpy as jnp
 from maxtext.checkpoint_conversion.utils import load_dynamic
 from maxtext.common import checkpoint_context
 from maxtext.common import emergency_checkpointing
+from maxtext.common.goodput import get_goodput_job_name
 from maxtext.common import grain_utility
 from maxtext.common import snapshotting
 from maxtext.common import train_state_nnx
@@ -549,6 +549,7 @@ def create_orbax_checkpoint_manager(
     todelete_full_path: str | None = None,
     ocdbt_target_data_file_size_bytes: int | None = None,
     colocated_python_checkpointing: bool = False,
+    async_checkpointing_timeout_secs: int | None = None,
 ):
   """Returns an Orbax v1 training ``Checkpointer``, or None if checkpointing is disabled."""
   if not enable_checkpointing:
@@ -580,6 +581,7 @@ def create_orbax_checkpoint_manager(
       todelete_subdir=todelete_subdir,
       partial_load=True,
       colocated_python_checkpointing=colocated_python_checkpointing,
+      async_checkpointing_timeout_secs=async_checkpointing_timeout_secs,
   )
 
   manager = ocp.training.Checkpointer(
@@ -593,84 +595,13 @@ def create_orbax_checkpoint_manager(
       preservation_policy=checkpoint_context.build_preservation_policy(
           max_to_keep=max_num_checkpoints_to_keep,
       ),
+      logger=orbax_logger,
   )
   # Necessary bridge to support v0 backward compatibility.
   manager.use_async = use_async  # pyrefly: ignore[missing-attribute]
-  if orbax_logger is not None:
-    _attach_checkpoint_logger(manager, orbax_logger)
 
   max_logging.log("Checkpoint manager created!")
   return manager
-
-
-def _attach_checkpoint_logger(manager: ocp.training.Checkpointer, orbax_logger: Any) -> None:
-  """Routes Orbax checkpoint step statistics to `orbax_logger` (e.g. Goodput).
-
-  The Orbax v1 `Checkpointer` does not expose a `logger` argument and builds its
-  internal v0 `CheckpointManager` with the default `StandardLogger`, so save
-  statistics never reach Cloud Logging. Attach the logger to the internal
-  manager so v0-compatible save step statistics are emitted again.
-
-  TODO: b/529622681 - Pass the logger via the public v1 API once Orbax supports it.
-
-  Args:
-    manager: The Orbax v1 training `Checkpointer`.
-    orbax_logger: An Orbax `AbstractLogger`, e.g. `ocp_logging.CloudLogger`.
-  """
-  internal_manager = getattr(manager, "_manager", None)
-  if internal_manager is None or not hasattr(internal_manager, "_logger"):
-    max_logging.warning(
-        "Could not attach checkpoint logger: Orbax v1 Checkpointer internals changed."
-        " Checkpoint save/restore statistics will not be sent to Cloud Logging."
-    )
-    return
-  try:
-    internal_manager._logger = orbax_logger  # pylint: disable=protected-access
-    # v1 `load_checkpointables` bypasses the internal manager's restore logging,
-    # so keep a handle to log restore statistics from `load_state_if_possible`.
-    manager.orbax_logger = orbax_logger  # pyrefly: ignore[missing-attribute]
-  except AttributeError as e:
-    max_logging.warning(
-        f"Could not attach checkpoint logger: {e}."
-        " Checkpoint save/restore statistics will not be sent to Cloud Logging."
-    )
-    return
-  max_logging.log("Attached checkpoint logger to Orbax v1 Checkpointer.")
-
-
-def _load_checkpointables_with_logging(
-    checkpoint_manager: ocp.training.Checkpointer,
-    step: int,
-    abstract_checkpointables: dict[str, Any],
-) -> dict[str, Any]:
-  """Loads checkpointables and logs v0-compatible restore step statistics."""
-  orbax_logger = getattr(checkpoint_manager, "orbax_logger", None)
-  if orbax_logger is None:
-    return checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
-
-  # Logging is auxiliary: failures here must never block the restore itself.
-  step_stats = None
-  try:
-    step_stats = ocp_logging.step_statistics.RestoreStepStatistics()
-    step_stats.step = step
-    step_stats.directory = str(checkpoint_manager.directory)
-  except Exception as e:  # pylint: disable=broad-exception-caught
-    max_logging.warning(f"Failed to initialize checkpoint restore statistics: {e}")
-
-  start_time = time.time()
-  restored = checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
-  end_time = time.time()
-
-  if step_stats is not None:
-    try:
-      step_stats.checkpoint_manager_start_time = start_time
-      step_stats.checkpointer_start_time = start_time
-      step_stats.checkpointer_duration_secs = end_time - start_time
-      step_stats.checkpoint_manager_duration_secs = end_time - start_time
-      orbax_logger.log_entry(dataclasses.asdict(step_stats))
-    except Exception as e:  # pylint: disable=broad-exception-caught
-      max_logging.warning(f"Failed to log checkpoint restore statistics: {e}")
-  return restored
 
 
 def print_save_message(step, async_checkpointing):
@@ -849,7 +780,7 @@ def load_state_if_possible(
         abstract_checkpointables["iter"] = grain_utility.for_restore(
             checkpoint_manager, step, data_iterator, expansion_factor_real_data
         )
-      restored = _load_checkpointables_with_logging(checkpoint_manager, step, abstract_checkpointables)
+      restored = checkpoint_manager.load_checkpointables(step, abstract_checkpointables)
       if is_diloco:
         restored_items = diloco_checkpoint_utils.from_diloco_checkpoint_dict(
             restored["items"], abstract_unboxed_pre_state, config=maxtext_config
@@ -916,7 +847,8 @@ def setup_checkpoint_logger(config) -> Any | None:  # pytype: disable=attribute-
     config: MaxText config.
 
   Returns:
-    An Orbax `CloudLogger` writing to the `goodput_<run_name>` log if
+    An Orbax `CloudLogger` writing to the `goodput_<job_name>` log (where
+    `job_name` is resolved via `get_goodput_job_name(config)`) if
     `enable_checkpoint_cloud_logger` is set, otherwise None.
   """
   if not config.enable_checkpoint_cloud_logger:
@@ -930,11 +862,10 @@ def setup_checkpoint_logger(config) -> Any | None:  # pytype: disable=attribute-
         " (is google-cloud-logging installed?). Checkpoint logs are disabled."
     )
     return None
-  logger_name = f"goodput_{config.run_name}"
+  job_name = get_goodput_job_name(config)
+  logger_name = f"goodput_{job_name}"
   try:
-    orbax_cloud_logger = cloud_logger_cls(
-        options=cloud_logger_options_cls(job_name=config.run_name, logger_name=logger_name)
-    )
+    orbax_cloud_logger = cloud_logger_cls(options=cloud_logger_options_cls(job_name=job_name, logger_name=logger_name))
   except Exception as e:  # pylint: disable=broad-exception-caught
     max_logging.warning(f"Failed to initialize Orbax CloudLogger: {e}. Checkpoint logs are disabled.")
     return None
@@ -1562,8 +1493,25 @@ def _filter_lora_trainable_state(state):
   return _filter_dict(state)
 
 
-def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=None, force=False):
-  """Wrapper for saving checkpoint."""
+def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=None, force=False, backup=False):
+  """Wrapper for saving checkpoint.
+
+  Args:
+    checkpoint_manager: The checkpoint manager.
+    step: The training step.
+    state: The train state to save.
+    config: The MaxText config.
+    data_iterator: The data iterator, saved alongside the state with grain.
+    force: Save even if no checkpoint is due at this step.
+    backup: Multi-Tier Checkpointing only: ask for this step to be backed up to persistent storage, regardless
+      of the backup interval (e.g. at an epoch or phase boundary). Implies `force`. `save_checkpoint` is expected
+      to be called at most once per step, and the request is attached to that save; calling it a second time for
+      an already saved step with `backup=True` is not supported (Orbax raises `StepAlreadyExistsError`).
+  """
+  if backup:
+    if not isinstance(checkpoint_manager, EmergencyReplicatorCheckpointManager):
+      raise ValueError("backup=True requires Multi-Tier Checkpointing (`enable_multi_tier_checkpointing=True`).")
+    force = True
   # Allow struct.PyTreeNode so Flax dataclass states (e.g. DiLoCoTrainState) aren't cleared to empty dicts ({})
   if not isinstance(state, (dict, nnx.State, train_state.TrainState, struct.PyTreeNode)):
     if isinstance(state, train_state_nnx.TrainStateNNX):
@@ -1603,7 +1551,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
 
   # Emergency / replicator managers keep the v0 save path.
   if isinstance(checkpoint_manager, (EmergencyCheckpointManager, EmergencyReplicatorCheckpointManager)):
-    return emergency_checkpointing.save(checkpoint_manager, step, state, config, force)
+    return emergency_checkpointing.save(checkpoint_manager, step, state, config, force, backup=backup)
 
   # Record config properties needed to validate compatibility at load time
   # (e.g. proactive scan_layers verification, LoRA restore).
@@ -1621,7 +1569,7 @@ def save_checkpoint(checkpoint_manager, step, state, config=None, data_iterator=
       and getattr(config, "dataset_type", None) == "grain"
       and not isinstance(data_iterator, PlaceHolderDataIterator)
   ):
-    checkpointables["iter"] = grain_utility.for_save(step, data_iterator, config.expansion_factor_real_data)
+    checkpointables["iter"] = grain_utility.for_save(data_iterator, config.expansion_factor_real_data)
   # The v1 Checkpointer raises for an already-existing step BEFORE consulting the
   # save decision policy; v0 silently skipped such saves (should_save ran first).
   # Preserve v0 semantics: e.g. resuming from a non-latest step into a directory

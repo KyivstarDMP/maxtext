@@ -162,7 +162,7 @@ class MetricLoggerTextTest(unittest.TestCase):
     with mock.patch.object(data_processing_utils, "_build_tokenizer_cached", return_value=loaded) as build:
       self.assertIs(logger._get_tokenizer(), loaded)
       self.assertIs(logger._get_tokenizer(), loaded)
-    build.assert_called_once_with("example/model", "huggingface", False, False, None, "revision")
+    build.assert_called_once_with("example/model", "huggingface", False, False, None, "revision", trust_remote_code=False)
 
   @mock.patch("jax.process_index", return_value=0)
   def test_tokenizer_failure_is_cached_and_warned_once(self, _):

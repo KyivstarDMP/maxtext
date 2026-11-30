@@ -93,7 +93,7 @@ from maxtext.integration.vllm.maxtext_vllm_rollout import MaxTextVllmRollout
 from maxtext.trainers.post_train.rl.evaluate_rl import evaluate
 from maxtext.trainers.post_train.rl import utils_rl
 from maxtext.input_pipeline.instruction_data_processing import load_data_template_from_file
-from maxtext.utils import max_logging, max_utils, model_creation_utils
+from maxtext.utils import max_logging, max_utils, maxtext_utils, model_creation_utils
 from maxtext.utils.model_creation_utils import get_rollout_kwargs_for_parallelism
 
 _RECURRENT_ROLLOUT_DECODER_BLOCKS = frozenset((DecoderBlockType.QWEN3_NEXT, DecoderBlockType.QWEN3_5))
@@ -389,12 +389,37 @@ def build_rl_profiler_config(
   """Returns an RLProfileConfig if xplane profiling is enabled, else None."""
   if trainer_config.profiler != "xplane":
     return None
+  rl_cfg = getattr(trainer_config, "rl", None)
+  rl_fields = getattr(types.RL, "model_fields")
+  start_invocation = getattr(
+      rl_cfg,
+      "profiler_start_invocation",
+      getattr(
+          trainer_config,
+          "skip_first_n_steps_for_profiler",
+          rl_fields["profiler_start_invocation"].default,
+      ),
+  )
+  num_invocations = getattr(
+      rl_cfg,
+      "profiler_num_invocations",
+      getattr(
+          trainer_config,
+          "profiler_steps",
+          rl_fields["profiler_num_invocations"].default,
+      ),
+  )
+  timeout_secs = getattr(
+      rl_cfg,
+      "profiler_timeout_secs",
+      rl_fields["profiler_timeout_secs"].default,
+  )
   return rl_cluster_lib.RLProfileConfig(
-      start_invocation=trainer_config.rl.profiler_start_invocation,
-      num_invocations=trainer_config.rl.profiler_num_invocations,
+      start_invocation=start_invocation,
+      num_invocations=num_invocations,
       output_dir=trainer_config.tensorboard_dir,
       managed_mldiagnostics=trainer_config.managed_mldiagnostics,
-      timeout_secs=trainer_config.rl.profiler_timeout_secs,
+      timeout_secs=timeout_secs,
   )
 
 
@@ -597,8 +622,6 @@ def create_rl_components(  # pylint: disable=too-many-positional-arguments
         system_prompt=trainer_config.rl.system_prompt,
         epsilon_high=trainer_config.rl.epsilon_high,
         use_rollout_logps=trainer_config.rl.use_rollout_logps,
-        force_on_policy_ratio=trainer_config.rl.force_on_policy_ratio,
-        log_sampler_trainer_agreement=(trainer_config.rl.log_sampler_trainer_agreement),
         **_kwargs_supported_by(
             AgenticGrpoConfig,
             reward_num_workers=trainer_config.reward_num_workers,
@@ -668,14 +691,22 @@ def rl_train(argv: Sequence[str], kwargs: dict):
       kwargs,
       config_class=types.RLConfig,
   )
+  if getattr(trainer_config, "context_parallel_load_balance", False) and (
+      getattr(trainer_config, "ici_context_parallelism", 1) != 1
+      or getattr(trainer_config, "dcn_context_parallelism", 1) != 1
+      or getattr(trainer_config, "context_sharding", "context") != "context"
+  ):
+    trainer_mesh = maxtext_utils.get_mesh_from_config(trainer_config, trainer_devices)
+    max_utils.check_no_load_balanced_context_parallelism(trainer_config, "train_rl", mesh=trainer_mesh)
   install_pathways_multihost_profiler_patch(trainer_config.rl.profiler_max_num_hosts)
 
   # Create the ML Diagnostics run before any tunix object: `RLCluster` builds
   # `RLProfiler`, whose managed backend preflights `Xprof._ensure_initialized()`
   # and raises if no MLRun is active. Both configs are uploaded (sampler keys
-  # that differ from the trainer's are recorded as `sampler.<key>`).
+  # that differ from the trainer's are recorded as `sampler.<key>`). The run is
+  # labelled `rl_orchestrator=tunix` because MaxText RL training delegates to tunix.
   if trainer_config.managed_mldiagnostics:
-    ManagedMLDiagnostics(trainer_config, sampler_config=sampler_config)
+    ManagedMLDiagnostics(trainer_config, sampler_config=sampler_config, rl_orchestrator="TUNIX")
 
   goodput_recorder = create_goodput_recorder(trainer_config)
   record_goodput(goodput_recorder, RECORD_JOB_START_TIME)

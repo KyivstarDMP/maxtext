@@ -17,6 +17,7 @@
 import dataclasses
 import json
 import os
+import re
 import warnings
 from collections.abc import Mapping
 from threading import current_thread
@@ -27,12 +28,14 @@ if TYPE_CHECKING:
   import tensorflow as tf
 
 import grain.python as grain
+import jax
 import numpy as np
 from grain._src.python.dataset.sources.tfrecord_dataset import _TFRecordReader, _TFRecordDatasetIterator  # pylint: disable=protected-access
 from grain.experimental import FlatMapTransform, TFRecordIterDataset
 from maxtext.diffusion.block_diffusion import corruption as block_diffusion_corruption
 from jinja2.exceptions import TemplateError
 from maxtext.input_pipeline.protos import example_pb2
+from maxtext.input_pipeline import encoding_dsv4
 from maxtext.input_pipeline import tokenizer
 from maxtext.multimodal import processor as mm_processor
 from maxtext.multimodal import utils as mm_utils
@@ -52,10 +55,24 @@ def normalize_features(x, column_name):
   return {"inputs": x[column_name], "targets": x[column_name]}
 
 
-def get_tokenizer(tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token=None, tokenizer_revision=None):
+def get_tokenizer(
+    tokenizer_path,
+    tokenizer_type,
+    add_bos,
+    add_eos,
+    hf_access_token=None,
+    tokenizer_revision=None,
+    trust_remote_code=False,
+):
   # Load tokenizer
   tokenizer_model = tokenizer.build_tokenizer(
-      tokenizer_path, tokenizer_type, add_bos, add_eos, hf_access_token, tokenizer_revision
+      tokenizer_path,
+      tokenizer_type,
+      add_bos,
+      add_eos,
+      hf_access_token,
+      tokenizer_revision,
+      trust_remote_code=trust_remote_code,
   )
   return tokenizer_model
 
@@ -182,6 +199,22 @@ def pre_process_image_sft(example, image_column, config):
   return example
 
 
+def prepend_bos(example, column_name, bos_id):
+  """Prepends `bos_id` to the token ids in `example[column_name]` unless they already start with it.
+
+  Multimodal SFT tokenizes without BOS because `reformat_prompt` writes the chat format, so prompts whose format
+  leaves BOS to the token ids (see `mm_processor.reformatted_prompt_needs_bos`) get it here.
+  """
+  tokens = example[column_name]
+  if len(tokens) == 0 or tokens[0] != bos_id:
+    if isinstance(tokens, np.ndarray):
+      tokens = np.concatenate([np.asarray([bos_id], dtype=tokens.dtype), tokens])
+    else:
+      tokens = [bos_id, *tokens]
+  example[column_name] = tokens
+  return example
+
+
 def prepare_text_for_image_fusion(example, column_name, config):
   """prepare text for image fusion for multimodal SFT"""
   example[column_name] = mm_processor.prepare_text_for_image_fusion(
@@ -263,6 +296,46 @@ def extract_token_ids(tokens):
     return tokens
   else:
     raise ValueError(f"Can't extract token_ids from type {type(tokens)}")
+
+
+_DEEPSEEK_PAD_TOKEN = "<｜▁pad▁｜>"
+
+
+def fix_pad_token_if_needed(tokenizer_model) -> bool:
+  """Remaps pad_token to `<｜▁pad▁｜>` when the tokenizer shares one id for pad and EOS.
+
+  DeepSeek-V3, V3.2 and V4 tokenizers set pad_token == eos_token (id 1) while reserving
+  `<｜▁pad▁｜>` (id 2). SFT masks prompt targets with pad_id and drops targets equal to pad_id
+  from the loss, so a shared id also drops every completion EOS.
+
+  Args:
+    tokenizer_model: A Hugging Face tokenizer; modified in place.
+
+  Returns:
+    True if pad_token was remapped.
+  """
+  pad_id = getattr(tokenizer_model, "pad_token_id", None)
+  eos_id = getattr(tokenizer_model, "eos_token_id", None)
+  if pad_id is None or pad_id != eos_id:
+    return False
+  try:
+    if hasattr(tokenizer_model, "get_vocab"):
+      has_token = _DEEPSEEK_PAD_TOKEN in tokenizer_model.get_vocab()
+    elif hasattr(tokenizer_model, "convert_tokens_to_ids"):
+      token_id = tokenizer_model.convert_tokens_to_ids(_DEEPSEEK_PAD_TOKEN)
+      has_token = token_id is not None and token_id != getattr(tokenizer_model, "unk_token_id", None)
+    else:
+      has_token = False
+  except Exception:  # pylint: disable=broad-exception-caught
+    has_token = False
+  if not has_token:
+    return False
+  tokenizer_model.pad_token = _DEEPSEEK_PAD_TOKEN
+  max_logging.log(
+      f"Tokenizer pad_token_id == eos_token_id ({eos_id}); remapped pad_token to {_DEEPSEEK_PAD_TOKEN} "
+      f"(pad_id {tokenizer_model.pad_token_id}) so completion EOS tokens keep their loss weight."
+  )
+  return True
 
 
 def _split_turn_into_prompt_and_completion(tokenizer_model, round_msgs):
@@ -735,6 +808,88 @@ def _get_pinned_context_ids(
   return pinned_ids
 
 
+_DS4_TURN_RE = re.compile(
+    re.escape(encoding_dsv4.ASSISTANT_SP_TOKEN)
+    + f"({re.escape(encoding_dsv4.thinking_start_token)}|"
+    + f"{re.escape(encoding_dsv4.thinking_end_token)})"
+    + f"(?:{re.escape(encoding_dsv4.DS_TASK_SP_TOKENS['action'])})?"
+    + f"(.*?{re.escape(encoding_dsv4.eos_token)})",
+    re.DOTALL,
+)
+
+
+def _is_deepseek_v4(tokenizer_model, model_name=None) -> bool:
+  """Detects DeepSeek-V4 by model or tokenizer name.
+
+  Vocabulary checks are not used: the DeepSeek-V3.2 tokenizer has the same special tokens and
+  also ships without a chat template, but uses a different encoding.
+  """
+  for name in (model_name, getattr(tokenizer_model, "model_name", None), getattr(tokenizer_model, "name_or_path", None)):
+    if name and any(x in str(name).lower() for x in ("deepseek4", "deepseek-v4", "deepseek_v4")):
+      return True
+  return False
+
+
+def _format_conversations_dsv4(example, data_column_name):
+  """Formats DeepSeek-V4 conversational data using encoding_dsv4.encode_messages."""
+  raw_messages = example[data_column_name]
+  for idx, message in enumerate(raw_messages):
+    if message.get("role") == "system" and idx != 0:
+      raise ValueError(f"System message found at index {idx}. System messages must be at index 0.")
+
+  assistants = [m for m in raw_messages if m.get("role") == "assistant"]
+  if not assistants:
+    example["is_prompt"] = []
+    example[data_column_name] = []
+    return example
+
+  last_assistant_idx = max(i for i, m in enumerate(raw_messages) if m.get("role") == "assistant")
+  messages_to_encode = list(raw_messages[: last_assistant_idx + 1])
+  if example.get("tools") and not any(m.get("tools") for m in messages_to_encode):
+    target_idx = next(
+        (i for i, m in enumerate(messages_to_encode) if m.get("role") in ("system", "developer")),
+        None,
+    )
+    if target_idx is not None:
+      messages_to_encode[target_idx] = {**messages_to_encode[target_idx], "tools": example["tools"]}
+    else:
+      messages_to_encode.insert(0, {"role": "system", "content": "", "tools": example["tools"]})
+  thinking_mode = "thinking" if any(m.get("reasoning_content") for m in messages_to_encode) else "chat"
+  has_tools = bool(example.get("tools")) or any(
+      m.get("tools") or m.get("tool_calls") or m.get("role") == "tool" for m in messages_to_encode
+  )
+  text = encoding_dsv4.encode_messages(messages_to_encode, thinking_mode=thinking_mode, drop_thinking=not has_tools)
+  matches = list(_DS4_TURN_RE.finditer(text))
+  if len(matches) != len(assistants):
+    raise ValueError(
+        f"Mismatch between number of assistant messages ({len(assistants)}) "
+        f"and encoded turns ({len(matches)}). Encoded text: {text!r}"
+    )
+
+  messages = []
+  is_prompt = []
+  cursor = 0
+  for match in matches:
+    # In thinking mode, encode_messages drops the reasoning of assistant turns before the last user
+    # message and renders them after `</think>`. Keep those turns in the prompt so that only turns
+    # with their reasoning are trained.
+    if thinking_mode == "thinking" and match.group(1) == encoding_dsv4.thinking_end_token:
+      continue
+    messages.extend([text[cursor : match.start(2)], match.group(2)])
+    is_prompt.extend([True, False])
+    cursor = match.end(2)
+
+  if cursor != len(text):
+    raise ValueError(
+        f"Encoded text length ({len(text)}) does not match final completion boundary ({cursor}); "
+        f"the final assistant turn was not matched as a trainable completion: {text[cursor:]!r}"
+    )
+
+  example["is_prompt"] = is_prompt
+  example[data_column_name] = messages
+  return example
+
+
 def apply_chat_template(
     example,
     tokenizer_model,
@@ -744,6 +899,7 @@ def apply_chat_template(
     enable_thinking=True,
     return_segment_ids=True,
     preserve_thinking: bool | Literal["auto"] = "auto",
+    model_name=None,
 ):
   """Formats conversational data by applying the tokenizer's chat template
   and identifying prompt/completion segments for SFT masking.
@@ -760,6 +916,8 @@ def apply_chat_template(
       system/developer/tools block for long-example windowing.
     return_segment_ids: Emit aligned original IDs for downstream tokenization.
     preserve_thinking: Explicit template policy, or "auto" to omit the kwarg.
+    model_name: Optional model name used as a fallback to identify models
+      that use a custom chat encoder when `tokenizer_model.chat_template` is None.
 
   Returns:
     The modified `example` dictionary.
@@ -813,6 +971,8 @@ def apply_chat_template(
     return prompt_ids[len(baseline_ids) :]
 
   try:
+    if getattr(tokenizer_model, "chat_template", None) is None and _is_deepseek_v4(tokenizer_model, model_name):
+      return _format_conversations_dsv4(example, data_column_name)
     for idx, message in enumerate(conversation):
       if message["role"] in ("system", "developer"):
         if idx != 0:
@@ -2717,3 +2877,44 @@ class ComputeQwen3OmniPositions(grain.MapTransform):
       element.pop("second_per_grids", None)
 
     return element
+
+
+def get_data_replica(config) -> tuple[int, int]:
+  """Returns `(data_replica_index, num_data_replicas_per_process)` of the data replica `config` loads for.
+
+  Configs without these fields (e.g. duck-typed test configs) load for a single replica.
+
+  Raises:
+    ValueError: If the index is not in `[0, num_data_replicas_per_process)`.
+  """
+  num_replicas = getattr(config, "num_data_replicas_per_process", 1)
+  replica_index = getattr(config, "data_replica_index", 0)
+  if num_replicas < 1 or not 0 <= replica_index < num_replicas:
+    raise ValueError(
+        f"data_replica_index ({replica_index}) must be in [0, num_data_replicas_per_process ({num_replicas}))."
+    )
+  return replica_index, num_replicas
+
+
+def get_all_replicas_batch_size(config, batch_size: int) -> int:
+  """Returns the per-step batch of all `num_data_replicas_per_process` replicas, given one replica's `batch_size`.
+
+  A config's global batch sizes (e.g. `global_batch_size_to_load`) are those of its own replica, but the shards of
+  `get_dataloading_shard` cover all replicas. Anything sized for the whole shard set, such as ElasticIterator's
+  global batch or the mmap_npy sample budget, must use this total.
+  """
+  return batch_size * get_data_replica(config)[1]
+
+
+def get_dataloading_shard(config, process_indices: list[int], shard_offset: int = 0, shards_per_host: int = 1):
+  """Returns `(shard_index, shard_count)` of the data this process and data replica should load.
+
+  Loading host `h` (its position in `process_indices`) owns shards `shard_offset * num_hosts + h` for
+  `shard_offset < shards_per_host`; each of those is further split among the process's
+  `num_data_replicas_per_process` replicas. Consumers that size batches or sample budgets for all
+  `shard_count` shards must scale the replica's batch with `get_all_replicas_batch_size`.
+  """
+  replica_index, num_replicas = get_data_replica(config)
+  num_hosts = len(process_indices)
+  host_shard = shard_offset * num_hosts + process_indices.index(jax.process_index())
+  return host_shard * num_replicas + replica_index, num_hosts * shards_per_host * num_replicas

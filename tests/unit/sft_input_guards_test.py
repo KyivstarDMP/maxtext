@@ -233,6 +233,7 @@ def test_empty_host_padding_template_is_specific_to_named_eval(force_padding, us
       generate_padding_batch_eval=True,
       elastic_enabled=False,
       colocated_python_data_input=False,
+      hf_access_token=None,
   )
   with (
       mock.patch.object(grain_data_processing, "get_datasets", return_value=[]),

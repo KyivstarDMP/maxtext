@@ -14,6 +14,7 @@
 
 """Multimodal data preprocessor router."""
 
+from maxtext.common.common_types import AudioDecoderBlockType
 from maxtext.multimodal import utils as mm_utils
 
 # model_name -> (vision_encoder_block, decoder_block) mapping
@@ -46,6 +47,8 @@ _MODEL_TO_BLOCKS = {
     # Weaver
     "weaver-mini": ("qwen3_vl", "qwen3"),
     "weaver-max": ("qwen3_vl", "qwen3"),
+    # Ming (audio-only, no vision tower)
+    "ming-3.0-audio-tiny": (None, "ming"),
 }
 
 
@@ -113,6 +116,10 @@ def preprocess_mm_data(config):
     from maxtext.multimodal.processor_qwen3_omni import preprocess_mm_data_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     processor_outputs = preprocess_mm_data_qwen3_omni(config)
+  elif _get_decoder_block(config) in ["ming"]:
+    from maxtext.multimodal.processor_ming import preprocess_mm_data_ming  # pylint: disable=import-outside-toplevel
+
+    processor_outputs = preprocess_mm_data_ming(config)
   else:
     raise ValueError(
         f"Model {config.model_name} (vision block {vision_block}) not supported for multimodal preprocessing."
@@ -169,17 +176,29 @@ def get_image_offsets(config, processor_output: mm_utils.PreprocessorOutput | No
     from maxtext.multimodal.processor_qwen3_omni import get_mm_offsets_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     return get_mm_offsets_qwen3_omni(config, processor_output)
+  elif decoder_block in ["ming"]:
+    from maxtext.multimodal.processor_ming import get_audio_offsets_ming  # pylint: disable=import-outside-toplevel
+
+    return get_audio_offsets_ming(processor_output)
   else:
     return 0
 
 
-def reformat_prompt(prompt, image_placeholder, model_name, num_images, video_placeholder="<|video|>", num_videos=0):
+def reformat_prompt(
+    prompt,
+    image_placeholder,
+    model_name,
+    num_images,
+    video_placeholder="<|video|>",
+    num_videos=0,
+    audio_placeholder="<|audio|>",
+    num_audios=0,
+):
   """Reformat prompt for different models."""
   vision_block = _get_vision_block(model_name)
-  if vision_block is None:
-    return prompt
-
   decoder_block = _get_decoder_block(model_name)
+  if vision_block is None and decoder_block != "ming":
+    return prompt
 
   if decoder_block in ["gemma3"]:
     from maxtext.multimodal.processor_gemma3 import reformat_prompt_gemma3  # pylint: disable=import-outside-toplevel
@@ -203,17 +222,32 @@ def reformat_prompt(prompt, image_placeholder, model_name, num_images, video_pla
         video_placeholder=video_placeholder,
         num_videos=num_videos,
     )
+  elif decoder_block in ["ming"]:
+    from maxtext.multimodal.processor_ming import reformat_prompt_ming  # pylint: disable=import-outside-toplevel
+
+    return reformat_prompt_ming(prompt, audio_placeholder=audio_placeholder, num_audios=num_audios)
   else:
     return prompt
+
+
+def reformatted_prompt_needs_bos(model_name):
+  """Whether the BOS token id has to be prepended to the tokens of a `reformat_prompt` output.
+
+  The chat formats written by `reformat_prompt` either spell out their BOS token (Gemma 4's `<bos>`, Llama 4's
+  `<|begin_of_text|>`) or have none (Qwen3). Gemma 3's format starts with `<bos>` as well, but it is left to the token
+  ids because the Gemma 3 SentencePiece tokenizer does not parse `<bos>` written in text. Callers that skip the
+  tokenizer's own BOS (decoding with a chat-template tokenizer, multimodal SFT) must add it back: without BOS, Gemma 3
+  output is unreliable, e.g. an immediate `<end_of_turn>` (an empty answer).
+  """
+  return _get_vision_block(model_name) is not None and _get_decoder_block(model_name) == "gemma3"
 
 
 def reformat_response(response, model_name):
   """Reformat response for different models."""
   vision_block = _get_vision_block(model_name)
-  if vision_block is None:
-    return response
-
   decoder_block = _get_decoder_block(model_name)
+  if vision_block is None and decoder_block != "ming":
+    return response
 
   if decoder_block in ["llama4"]:
     formatted_response = f"{response}<|eot|>"
@@ -226,6 +260,9 @@ def reformat_response(response, model_name):
     return formatted_response
   elif decoder_block in ["qwen3", "qwen3_moe", "qwen3_5"]:
     formatted_response = f"{response}<|im_end|>"
+    return formatted_response
+  elif decoder_block in ["ming"]:
+    formatted_response = f"{response}<|role_end|>"
     return formatted_response
   else:
     return response
@@ -262,6 +299,10 @@ def prepare_text_for_image_fusion(tokens, config, processor_output=None):
     from maxtext.multimodal.processor_qwen3_omni import add_extra_tokens_for_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     return add_extra_tokens_for_qwen3_omni(tokens, config, processor_output)
+  elif decoder_block in ["ming"]:
+    from maxtext.multimodal.processor_ming import add_extra_tokens_for_ming  # pylint: disable=import-outside-toplevel
+
+    return add_extra_tokens_for_ming(tokens, processor_output)
   else:
     raise ValueError(f"Model {config.model_name} (vision block {vision_block}) does not support multimodal inference.")
 
@@ -304,6 +345,10 @@ def get_dummy_audio_shape_for_init(config):
     from maxtext.multimodal.processor_qwen3_omni import get_dummy_audio_shape_for_init_qwen3_omni  # pylint: disable=import-outside-toplevel
 
     audio_shape = get_dummy_audio_shape_for_init_qwen3_omni(config)
+  elif config.model_name.startswith("ming"):
+    from maxtext.multimodal.processor_ming import get_dummy_audio_shape_for_init_ming  # pylint: disable=import-outside-toplevel
+
+    audio_shape = get_dummy_audio_shape_for_init_ming(config)
 
   return audio_shape
 
@@ -358,6 +403,10 @@ def get_bidirectional_mask_audio(config, decoder_input_tokens):
 
     # Create bidirectional_mask for audio token merging
     bidirectional_mask_audio = decoder_input_tokens == tokens.audio_pad
+  elif config.model_name in ["ming-3.0-audio-tiny"]:
+    from maxtext.multimodal.processor_ming import AUDIO_PAD_ID  # pylint: disable=import-outside-toplevel
+
+    bidirectional_mask_audio = decoder_input_tokens == AUDIO_PAD_ID
   return bidirectional_mask_audio
 
 
@@ -372,3 +421,37 @@ def downsample_video_mask_to_tokens(video_mask, config):
 
     return downsample_qwen3_video_mask(video_mask, config)
   raise ValueError(f"Model {config.model_name} does not support padded video-mask reduction.")
+
+
+# --------------------------------------------------------------------------
+# Speech generation (text -> speech) frontends, routed by `config.audio_decoder_block`.
+# --------------------------------------------------------------------------
+
+
+def split_tts_text(config) -> list[str]:
+  """Splits `config.prompt` into the text fragments the audio decoder synthesizes one at a time."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal.processor_ming import split_text  # pylint: disable=import-outside-toplevel
+
+    return split_text(config.prompt, config.ming_talker_max_fragment_length)
+  raise ValueError(f"audio_decoder_block={config.audio_decoder_block} does not support speech generation.")
+
+
+def get_tts_input_ids(config, tokenizer, text: str):
+  """Decoder prompt token ids `[L]` that make the audio decoder speak `text`."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal import processor_ming  # pylint: disable=import-outside-toplevel
+
+    prompt = processor_ming.build_tts_prompt(config.ming_talker_language)
+    instruction = processor_ming.build_ip_instruction(config.ming_talker_ip_name)
+    return processor_ming.talker_input_ids(tokenizer, text, prompt, instruction)
+  raise ValueError(f"audio_decoder_block={config.audio_decoder_block} does not support speech generation.")
+
+
+def postprocess_tts_waveform(config, waveform, sample_rate: int):
+  """Model-specific cleanup of one fragment's waveform `[T]` (e.g. trailing-silence trimming)."""
+  if config.audio_decoder_block == AudioDecoderBlockType.MING_TALKER:
+    from maxtext.multimodal.processor_ming import trim_trailing_silence  # pylint: disable=import-outside-toplevel
+
+    return trim_trailing_silence(waveform, sample_rate)
+  return waveform

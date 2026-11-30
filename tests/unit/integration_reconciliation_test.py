@@ -42,7 +42,7 @@ def test_tokenizer_cache_distinguishes_effective_bos_eos_and_revision():
   data_processing_utils._build_tokenizer_cached.cache_clear()  # pylint: disable=protected-access
   try:
     with mock.patch.object(data_processing_utils.tokenizer, "build_tokenizer") as build:
-      build.side_effect = lambda *args: SimpleNamespace(pad_id=0, identity=args)
+      build.side_effect = lambda *args, **kwargs: SimpleNamespace(pad_id=0, identity=args)
       first, _ = data_processing_utils.get_tokenizer_and_pad_id(config)
       repeated, _ = data_processing_utils.get_tokenizer_and_pad_id(config, add_bos=True, add_eos=False)
       changed, _ = data_processing_utils.get_tokenizer_and_pad_id(config, add_bos=False, add_eos=True)

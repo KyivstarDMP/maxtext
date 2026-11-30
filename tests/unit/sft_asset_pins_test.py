@@ -52,7 +52,7 @@ def test_local_tokenizer_backend_rejects_unused_revision(kind):
 def test_tfds_tokenizer_helper_forwards_revision_to_the_loader():
   with mock.patch.object(tokenizer, "build_tokenizer") as build:
     actual = input_pipeline_utils.get_tokenizer("example/tokenizer", "huggingface", False, True, None, REVISION)
-  build.assert_called_once_with("example/tokenizer", "huggingface", False, True, None, REVISION)
+  build.assert_called_once_with("example/tokenizer", "huggingface", False, True, None, REVISION, trust_remote_code=False)
   assert actual is build.return_value
 
 
@@ -155,6 +155,8 @@ def test_pad_id_loaders_forward_revision_before_model_setup(trainer):
         with (
             mock.patch.object(train_dpo, "get_tunix_config"),
             mock.patch.object(train_dpo, "maybe_record_goodput", return_value=nullcontext()),
+            mock.patch.object(train_dpo.maxtext_utils, "get_mesh_from_config"),
+            mock.patch.object(train_dpo.max_utils, "check_no_load_balanced_context_parallelism"),
         ):
           train_dpo.setup_trainer_state(config)
       else:

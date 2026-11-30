@@ -16,6 +16,7 @@
 
 from typing import Literal, Sequence, Collection
 from pathlib import Path
+from maxtext.configs.types import resolve_tokenizer_path
 from maxtext.utils import max_logging
 import transformers
 import tiktoken
@@ -230,6 +231,7 @@ class HFTokenizer:
       add_eos: bool,
       hf_access_token: str,
       tokenizer_revision: str | None = None,
+      trust_remote_code: bool = False,
   ):
     requested_revision = tokenizer_revision or None
     max_logging.log(f"tokenizer path={model_path} revision={requested_revision}")
@@ -240,6 +242,7 @@ class HFTokenizer:
           add_eos_token=add_eos,
           token=hf_access_token,
           revision=requested_revision,
+          trust_remote_code=trust_remote_code,
       )
     except Exception as e:
       raise ValueError(f"Failed to load Hugging Face tokenizer from {model_path}: {e}") from e
@@ -262,18 +265,22 @@ def build_tokenizer(
     add_eos,
     hf_access_token,
     tokenizer_revision=None,
+    trust_remote_code=False,
 ):
-  """Loads the tokenizer at `tokenizer_path`"""
+  """Loads the tokenizer at `tokenizer_path`. `trust_remote_code` applies to the huggingface type only."""
   if tokenizer_revision and tokenizer_type != "huggingface":
     raise ValueError(
         "tokenizer_revision requires tokenizer_type=huggingface; local tokenizer files do not use Hub revisions."
     )
+  tokenizer_path = resolve_tokenizer_path(tokenizer_path)
   max_logging.log(f"Tokenizer path: {tokenizer_path}")
   if tokenizer_type == "tiktoken":
     assert "tiktoken" in tokenizer_path, f"Invalid tokenizer type: {tokenizer_type} chosen for {tokenizer_path}"
     return TikTokenTokenizer(tokenizer_path, add_bos, add_eos)
   elif tokenizer_type == "huggingface":
-    return HFTokenizer(tokenizer_path, add_bos, add_eos, hf_access_token, tokenizer_revision)
+    return HFTokenizer(
+        tokenizer_path, add_bos, add_eos, hf_access_token, tokenizer_revision, trust_remote_code=trust_remote_code
+    )
   elif tokenizer_type == "sentencepiece":
     return SentencePieceTokenizer(tokenizer_path, add_bos, add_eos)
   else:

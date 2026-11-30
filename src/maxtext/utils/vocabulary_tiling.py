@@ -463,87 +463,188 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train, *, retur
     )
     head_params = maybe_shard_with_name(head_params, head_physical_spec, shard_mode=config.shard_mode)
 
+  head_dtypes = jax.tree_util.tree_map(lambda x: x.dtype, head_params)
+
   def _logits_for_chunk(chunk_head_params, chunk_other_params, chunk_rest, hidden_chunk):
     local_model = nnx.merge(graphdef, chunk_head_params, chunk_other_params, chunk_rest, copy=True)
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
-  @jax.custom_vjp
-  def chunked_cross_entropy_loss(
-      chunk_head_params, chunk_other_params, chunk_rest, hidden_states, labels, segmentation, dataset_ids
-  ):
-    outputs, _ = _chunked_cross_entropy_loss_fwd(
-        chunk_head_params, chunk_other_params, chunk_rest, hidden_states, labels, segmentation, dataset_ids
-    )
-    return outputs
-
-  def _chunked_cross_entropy_loss_fwd(
-      chunk_head_params, chunk_other_params, chunk_rest, hidden_states, labels, segmentation, dataset_ids
-  ):
+  def _prepare_chunks(hidden_states, labels, segmentation, dataset_ids):
     batch_size, seq_len, emb_dim = hidden_states.shape
     vocab_tile_size = (batch_size * seq_len) // config.num_vocab_tiling
 
     reshaped_hidden_states = _reshape(
-        hidden_states, (config.num_vocab_tiling, vocab_tile_size, emb_dim), reshaped_hidden_spec
+        hidden_states,
+        (config.num_vocab_tiling, vocab_tile_size, emb_dim),
+        reshaped_hidden_spec,
     )
     reshaped_labels = _reshape(labels, (config.num_vocab_tiling, vocab_tile_size), reshaped_data_spec)
-    reshaped_segmentation = _reshape(segmentation, (config.num_vocab_tiling, vocab_tile_size), reshaped_data_spec)
+    reshaped_segmentation = _reshape(
+        segmentation,
+        (config.num_vocab_tiling, vocab_tile_size),
+        reshaped_data_spec,
+    )
     reshaped_dataset_ids = (
         _reshape(dataset_ids, (config.num_vocab_tiling, vocab_tile_size), reshaped_data_spec) if per_dataset else None
     )
+    return (
+        reshaped_hidden_states,
+        reshaped_labels,
+        reshaped_segmentation,
+        reshaped_dataset_ids,
+        batch_size,
+        seq_len,
+        emb_dim,
+    )
 
-    def _fwd_scan_body(accumulators, chunk_data):
-      loss_accumulator, z_loss_accumulator, loss_by_dataset, correct_by_dataset, total_correct = accumulators
-      hidden_chunk, label_chunk, segmentation_chunk, dataset_id_chunk = chunk_data
-      hidden_chunk = _maybe_shard_with_name(hidden_chunk, chunked_hidden_spec)
-      label_chunk = _maybe_shard_with_name(label_chunk, chunked_data_spec)
-      segmentation_chunk = _maybe_shard_with_name(segmentation_chunk, chunked_data_spec)
+  def _single_chunk_loss_fn(
+      input_head_params,
+      input_other_params,
+      input_rest,
+      input_hidden_chunk,
+      input_label_chunk,
+      input_segmentation_chunk,
+      input_dataset_id_chunk,
+  ):
+    """Returns the chunk's summed loss and, as auxiliary values, its z-loss and reporting-only dataset sums."""
+    chunk_logits = _logits_for_chunk(input_head_params, input_other_params, input_rest, input_hidden_chunk)
+    one_hot_label_chunk = jax.nn.one_hot(input_label_chunk, config.vocab_size)
+    chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_logits(
+        chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier
+    )
+    mask = input_segmentation_chunk != 0
+    masked_xent = chunk_xent * mask
+    masked_z_loss = jnp.sum(chunk_z_loss * mask)
 
-      chunk_logits = _logits_for_chunk(chunk_head_params, chunk_other_params, chunk_rest, hidden_chunk)
-      one_hot_label_chunk = jax.nn.one_hot(label_chunk, config.vocab_size)
-      chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_logits(
-          chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier
-      )
+    loss_by_dataset = correct_by_dataset = total_correct = None
+    if per_dataset:
+      input_dataset_id_chunk = _maybe_shard_with_name(input_dataset_id_chunk, chunked_data_spec)
+      loss_by_dataset = _sum_by_dataset(masked_xent, input_dataset_id_chunk, num_dataset_slots)
+      correct = (jnp.argmax(chunk_logits, axis=-1) == input_label_chunk) & mask
+      correct_by_dataset = _sum_by_dataset(correct.astype(jnp.int32), input_dataset_id_chunk, num_dataset_slots)
+      # This reference never reads dataset IDs or grouped counts.
+      total_correct = jnp.sum(correct.astype(jnp.int32))
+    return jnp.sum(masked_xent), (masked_z_loss, loss_by_dataset, correct_by_dataset, total_correct)
 
-      mask = segmentation_chunk != 0
-      masked_xent = chunk_xent * mask
-      if per_dataset:
-        dataset_id_chunk = _maybe_shard_with_name(dataset_id_chunk, chunked_data_spec)
-        loss_by_dataset += _sum_by_dataset(masked_xent, dataset_id_chunk, num_dataset_slots)
-        correct = (jnp.argmax(chunk_logits, axis=-1) == label_chunk) & mask
-        correct_by_dataset += _sum_by_dataset(correct.astype(jnp.int32), dataset_id_chunk, num_dataset_slots)
-        # This reference never reads dataset IDs or grouped counts.
-        total_correct += jnp.sum(correct.astype(jnp.int32))
-
-      return (
-          loss_accumulator + jnp.sum(masked_xent),
-          z_loss_accumulator + jnp.sum(chunk_z_loss * mask),
-          loss_by_dataset,
-          correct_by_dataset,
-          total_correct,
-      ), None
-
+  def _initial_losses():
     # Always accumulate in fp32 — `cross_entropy_with_logits` returns fp32 regardless of
     # logits dtype, and a bf16 carry would mismatch the body output type under lax.scan.
-    initial_acc = (
+    return (
         jnp.zeros((), dtype=jnp.float32),
         jnp.zeros((), dtype=jnp.float32),
         jnp.zeros(num_dataset_slots, dtype=jnp.float32) if per_dataset else None,
         jnp.zeros(num_dataset_slots, dtype=jnp.int32) if per_dataset else None,
         jnp.zeros((), dtype=jnp.int32) if per_dataset else None,
     )
+
+  def _accumulate(losses, masked_xent, chunk_aux):
+    loss_accumulator, z_loss_accumulator, loss_by_dataset, correct_by_dataset, total_correct = losses
+    masked_z_loss, chunk_loss_by_dataset, chunk_correct_by_dataset, chunk_total_correct = chunk_aux
+    if per_dataset:
+      loss_by_dataset += chunk_loss_by_dataset
+      correct_by_dataset += chunk_correct_by_dataset
+      total_correct += chunk_total_correct
+    return (
+        loss_accumulator + masked_xent,
+        z_loss_accumulator + masked_z_loss,
+        loss_by_dataset,
+        correct_by_dataset,
+        total_correct,
+    )
+
+  @jax.custom_vjp
+  def chunked_cross_entropy_loss(
+      chunk_head_params,
+      chunk_other_params,
+      chunk_rest,
+      hidden_states,
+      labels,
+      segmentation,
+      dataset_ids,
+  ):
+    reshaped_hidden_states, reshaped_labels, reshaped_segmentation, reshaped_dataset_ids, _, _, _ = _prepare_chunks(
+        hidden_states, labels, segmentation, dataset_ids
+    )
+
+    def _fwd_scan_body(losses, chunk_data):
+      hidden_chunk, label_chunk, segmentation_chunk, dataset_id_chunk = chunk_data
+      hidden_chunk = _maybe_shard_with_name(hidden_chunk, chunked_hidden_spec)
+      label_chunk = _maybe_shard_with_name(label_chunk, chunked_data_spec)
+      segmentation_chunk = _maybe_shard_with_name(segmentation_chunk, chunked_data_spec)
+
+      masked_xent, chunk_aux = _single_chunk_loss_fn(
+          chunk_head_params,
+          chunk_other_params,
+          chunk_rest,
+          hidden_chunk,
+          label_chunk,
+          segmentation_chunk,
+          dataset_id_chunk,
+      )
+      return _accumulate(losses, masked_xent, chunk_aux), None
+
     outputs, _ = jax.lax.scan(
         _fwd_scan_body,
-        initial_acc,
+        _initial_losses(),
         (reshaped_hidden_states, reshaped_labels, reshaped_segmentation, reshaped_dataset_ids),
     )
-    residuals = (
-        chunk_head_params,
-        chunk_other_params,
-        chunk_rest,
+    return outputs
+
+  def _chunked_cross_entropy_loss_fwd(
+      chunk_head_params,
+      chunk_other_params,
+      chunk_rest,
+      hidden_states,
+      labels,
+      segmentation,
+      dataset_ids,
+  ):
+    (
         reshaped_hidden_states,
         reshaped_labels,
         reshaped_segmentation,
+        reshaped_dataset_ids,
+        batch_size,
+        seq_len,
+        emb_dim,
+    ) = _prepare_chunks(hidden_states, labels, segmentation, dataset_ids)
+
+    def _fwd_and_bwd_scan_body(accumulators, chunk_data):
+      losses, grad_head_acc = accumulators
+      hidden_chunk, label_chunk, segmentation_chunk, dataset_id_chunk = chunk_data
+      hidden_chunk = _maybe_shard_with_name(hidden_chunk, chunked_hidden_spec)
+      label_chunk = _maybe_shard_with_name(label_chunk, chunked_data_spec)
+      segmentation_chunk = _maybe_shard_with_name(segmentation_chunk, chunked_data_spec)
+
+      # pylint: disable=unnecessary-lambda-assignment
+      loss_fn_for_vg = lambda p, h: _single_chunk_loss_fn(
+          p, chunk_other_params, chunk_rest, h, label_chunk, segmentation_chunk, dataset_id_chunk
+      )
+      (masked_xent, chunk_aux), (grad_head_update, grad_hidden_chunk) = jax.value_and_grad(
+          loss_fn_for_vg, argnums=(0, 1), has_aux=True
+      )(chunk_head_params, hidden_chunk)
+      grad_hidden_chunk = _maybe_shard_with_name(grad_hidden_chunk, chunked_hidden_spec)
+      grad_head_acc = jax.tree_util.tree_map(
+          lambda acc, update: acc + update.astype(jnp.float32), grad_head_acc, grad_head_update
+      )
+
+      return (_accumulate(losses, masked_xent, chunk_aux), grad_head_acc), grad_hidden_chunk
+
+    # Accumulate the losses and unnormalized head gradients in fp32 across chunks before
+    # scaling by loss_cotangent (1 / total_weights) in _chunked_cross_entropy_loss_bwd.
+    initial_grad_head = jax.tree_util.tree_map(lambda p: jnp.zeros_like(p, dtype=jnp.float32), chunk_head_params)
+    (outputs, grad_head), grad_reshaped_hidden_states = jax.lax.scan(
+        _fwd_and_bwd_scan_body,
+        (_initial_losses(), initial_grad_head),
+        (reshaped_hidden_states, reshaped_labels, reshaped_segmentation, reshaped_dataset_ids),
+    )
+    grad_reshaped_hidden_states = _maybe_shard_with_name(grad_reshaped_hidden_states, reshaped_hidden_spec)
+    residuals = (
+        grad_head,
+        grad_reshaped_hidden_states,
+        chunk_other_params,
+        chunk_rest,
         batch_size,
         seq_len,
         emb_dim,
@@ -551,51 +652,23 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train, *, retur
     return outputs, residuals
 
   def _chunked_cross_entropy_loss_bwd(residuals, cotangents):
-    # z_loss is folded into the xent loss; dataset vectors are reporting-only.
+    # z_loss is folded into the xent loss inside cross_entropy_with_logits; dataset vectors are reporting-only.
     loss_cotangent, _, _, _, _ = cotangents
 
     (
-        chunk_head_params,
+        grad_head,
+        grad_reshaped_hidden_states,
         chunk_other_params,
         chunk_rest,
-        reshaped_hidden_states,
-        reshaped_labels,
-        reshaped_segmentation,
         batch_size,
         seq_len,
         emb_dim,
     ) = residuals
 
-    def _single_chunk_loss_fn(input_head_params, input_hidden_chunk, input_label_chunk, input_segmentation_chunk):
-      chunk_logits = _logits_for_chunk(input_head_params, chunk_other_params, chunk_rest, input_hidden_chunk)
-      one_hot_label_chunk = jax.nn.one_hot(input_label_chunk, config.vocab_size)
-      xent, _ = max_utils.cross_entropy_with_logits(chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier)
-      return jnp.sum(xent * (input_segmentation_chunk != 0))
-
-    def _bwd_scan_body(grad_head_acc, chunk_data):
-      hidden_chunk, label_chunk, segmentation_chunk = chunk_data
-      hidden_chunk = _maybe_shard_with_name(hidden_chunk, chunked_hidden_spec)
-      label_chunk = _maybe_shard_with_name(label_chunk, chunked_data_spec)
-      segmentation_chunk = _maybe_shard_with_name(segmentation_chunk, chunked_data_spec)
-
-      # pylint: disable=unnecessary-lambda-assignment
-      loss_fn_for_vjp = lambda p, h: _single_chunk_loss_fn(p, h, label_chunk, segmentation_chunk)
-      _, vjp_fn = jax.vjp(loss_fn_for_vjp, chunk_head_params, hidden_chunk)
-      grad_head_update, grad_hidden_chunk = vjp_fn(1.0)
-      grad_hidden_chunk = _maybe_shard_with_name(grad_hidden_chunk, chunked_hidden_spec)
-
-      grad_head_acc = jax.tree_util.tree_map(lambda acc, update: acc + update, grad_head_acc, grad_head_update)
-      return grad_head_acc, grad_hidden_chunk
-
-    initial_grad_head = jax.tree_util.tree_map(jnp.zeros_like, chunk_head_params)
-
-    grad_head, grad_reshaped_hidden_states = jax.lax.scan(
-        _bwd_scan_body, initial_grad_head, (reshaped_hidden_states, reshaped_labels, reshaped_segmentation)
+    grad_head = jax.tree_util.tree_map(lambda g, dt: (g * loss_cotangent).astype(dt), grad_head, head_dtypes)
+    grad_reshaped_hidden_states = (grad_reshaped_hidden_states.astype(jnp.float32) * loss_cotangent).astype(
+        grad_reshaped_hidden_states.dtype
     )
-    grad_reshaped_hidden_states = _maybe_shard_with_name(grad_reshaped_hidden_states, reshaped_hidden_spec)
-    grad_head = jax.tree_util.tree_map(lambda g: g * loss_cotangent, grad_head)
-    grad_reshaped_hidden_states *= loss_cotangent
-    grad_head = jax.tree_util.tree_map(lambda x, y: y.astype(x.dtype), chunk_head_params, grad_head)
     grad_reshaped_hidden_states = _reshape(grad_reshaped_hidden_states, (batch_size, seq_len, emb_dim), hidden_spec)
 
     # Return explicit zeros for other_params and rest, not None. With None, JAX builds
@@ -607,7 +680,7 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train, *, retur
         grad_head,
         grad_other,
         grad_rest,
-        grad_reshaped_hidden_states.astype(reshaped_hidden_states.dtype),
+        grad_reshaped_hidden_states,
         None,
         None,
         None,

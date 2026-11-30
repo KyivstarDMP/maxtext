@@ -75,6 +75,7 @@ def _build_tokenizer_cached(
     add_eos,
     hf_access_token,
     tokenizer_revision=None,
+    trust_remote_code=False,
 ):
   """Build a tokenizer once per distinct configuration, then reuse it.
 
@@ -92,6 +93,7 @@ def _build_tokenizer_cached(
       add_eos,
       hf_access_token,
       tokenizer_revision,
+      trust_remote_code=trust_remote_code,
   )
 
 
@@ -108,6 +110,7 @@ def get_tokenizer_and_pad_id(
       eos,
       config.hf_access_token,
       getattr(config, "tokenizer_revision", "") or None,
+      trust_remote_code=getattr(config, "tokenizer_trust_remote_code", False),
   )
   if tokenizer_model.pad_id is not None:
     pad_id = tokenizer_model.pad_id
