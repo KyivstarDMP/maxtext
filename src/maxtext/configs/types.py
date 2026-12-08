@@ -737,6 +737,18 @@ class LogitsAndLoss(BaseModel):
       True,
       description="If logits_via_embedding is true, normalize pre-softmax logits.",
   )
+  scale_embedding_at_lookup: bool = Field(
+      False,
+      description=(
+          "Store the token embedding table unscaled (Hugging Face convention) and multiply looked-up text token "
+          "embeddings by sqrt(emb_dim) in the forward pass. The tied head then does not divide logits by sqrt(emb_dim) "
+          "(normalize_embedding_logits is ignored). Used by Gemma; converters and checkpoints must use the same value."
+      ),
+  )
+  skip_embedding_scale_check: bool = Field(
+      False,
+      description="Skip the load-time check that the embedding table matches the scale_embedding_at_lookup convention.",
+  )
   logits_dot_in_fp32: bool = Field(False, description="Use fp32 for the logits dot product for stability.")
   cast_logits_to_fp32: bool = Field(True, description="Whether to cast the final logits to fp32.")
   lm_head_weight_grad_in_kernel_order: bool | None = Field(

@@ -1772,7 +1772,8 @@ class NNXDecoder(nnx.Module):
       attend_dtype = jnp.float32 if cfg.logits_dot_in_fp32 else cfg.dtype
       logits = attend_on_embedding(y, embedding_table, attend_dtype, self.config, out_sharding)
 
-      if self.config.normalize_embedding_logits:
+      # With scale_embedding_at_lookup the table is stored unscaled (HF convention), so the logits need no division.
+      if self.config.normalize_embedding_logits and not self.config.scale_embedding_at_lookup:
         # Correctly normalize pre-softmax logits for this shared case.
         logits = logits / jnp.sqrt(y.shape[-1])
       if cfg.final_logits_soft_cap:
