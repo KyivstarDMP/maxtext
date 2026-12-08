@@ -202,8 +202,12 @@ def GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
     # Note: config["hidden_size"] is the HF hidden size from the HF config object
     normalizer = np.dtype("bfloat16").type(config["text_config"]["hidden_size"] ** 0.5)
 
+    # With `scale_embedding_at_lookup` the table is stored in the HF convention (unscaled) and
+    # sqrt(hidden_size) is applied in the forward pass, so only padding/truncation is needed.
+    if getattr(maxtext_config, "scale_embedding_at_lookup", False):
+      scaled_tensor = input_tensor
     # Apply scaling first
-    if saving_to_hf:  # MaxText to HF
+    elif saving_to_hf:  # MaxText to HF
       scaled_tensor = (input_tensor / normalizer).astype(input_tensor.dtype)
     else:  # HF to MaxText
       scaled_tensor = (input_tensor * normalizer).astype(input_tensor.dtype)
@@ -497,15 +501,19 @@ def GEMMA2_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
     # TODO(wenxindongwork), Perhaps, this dtype should be the activation dtype
     normalizer = np.dtype("float32").type(config["hidden_size"] ** 0.5)
 
+    # With `scale_embedding_at_lookup` the table keeps the HF convention (no sqrt(d) factor).
+    scale = not getattr(maxtext_config, "scale_embedding_at_lookup", False)
     if saving_to_hf:
       target_tensor = input_tensor[: target_shape[0], : target_shape[1]]
-      target_tensor = target_tensor / normalizer
+      if scale:
+        target_tensor = target_tensor / normalizer
       target_tensor = target_tensor.astype(input_tensor.dtype)
       return target_tensor
     else:
       target_tensor = np.zeros(target_shape, dtype=input_tensor.dtype)
       target_tensor[: input_tensor.shape[0], : input_tensor.shape[1]] = input_tensor
-      target_tensor = target_tensor * normalizer
+      if scale:
+        target_tensor = target_tensor * normalizer
       target_tensor = target_tensor.astype(input_tensor.dtype)
       return target_tensor
 
@@ -3497,13 +3505,17 @@ def GEMMA4_SMALL_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers
 
   def pad_hf_embedding_layer(input_tensor, target_shape):
     normalizer = np.dtype("float32").type(tcfg["hidden_size"] ** 0.5)
+    # With `scale_embedding_at_lookup` the table keeps the HF convention (no sqrt(d) factor).
+    scale = not getattr(maxtext_config, "scale_embedding_at_lookup", False)
     if saving_to_hf:
       target_tensor = input_tensor[: target_shape[0], : target_shape[1]]
-      target_tensor = target_tensor / normalizer
+      if scale:
+        target_tensor = target_tensor / normalizer
       return target_tensor.astype(input_tensor.dtype)
     target_tensor = np.zeros(target_shape, dtype=input_tensor.dtype)
     target_tensor[: input_tensor.shape[0], : input_tensor.shape[1]] = input_tensor
-    target_tensor = target_tensor * normalizer
+    if scale:
+      target_tensor = target_tensor * normalizer
     return target_tensor.astype(input_tensor.dtype)
 
   def reshape_kernel(input_tensor, target_shape):
@@ -3587,14 +3599,18 @@ def GEMMA4_MAXTEXT_TO_HF_PARAM_HOOK_FN(config, maxtext_config, scan_layers=False
 
   def pad_hf_embedding_layer(input_tensor, target_shape):
     normalizer = np.dtype("float32").type(tcfg["hidden_size"] ** 0.5)
+    # With `scale_embedding_at_lookup` the table keeps the HF convention (no sqrt(d) factor).
+    scale = not getattr(maxtext_config, "scale_embedding_at_lookup", False)
     if saving_to_hf:
       target_tensor = input_tensor[: target_shape[0], : target_shape[1]]
-      target_tensor = target_tensor / normalizer
+      if scale:
+        target_tensor = target_tensor / normalizer
       return target_tensor.astype(input_tensor.dtype)
     else:
       target_tensor = np.zeros(target_shape, dtype=input_tensor.dtype)
       target_tensor[: input_tensor.shape[0], : input_tensor.shape[1]] = input_tensor
-      target_tensor = target_tensor * normalizer
+      if scale:
+        target_tensor = target_tensor * normalizer
       return target_tensor.astype(input_tensor.dtype)
 
   def reshape_kernel(input_tensor, target_shape):
