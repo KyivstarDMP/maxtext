@@ -39,6 +39,7 @@ from maxtext.input_pipeline import multihost_dataloading
 from maxtext.optimizers import optimizers
 from maxtext.trainers.diloco import diloco
 from maxtext.utils import diloco_sharding
+from maxtext.utils import embedding_scale_check
 from maxtext.utils import elastic_utils
 from maxtext.utils import lora_utils
 from maxtext.utils import max_logging
@@ -514,6 +515,9 @@ def setup_train_loop(config, recorder, devices=None, elastic_retry_cache=None):
       with logical_axis_rules(config.logical_axis_rules):
         _, state_params, _ = nnx.split(state.model, nnx.Param, ...)
         _, state_mesh_shardings_params, _ = nnx.split(state_mesh_shardings.model, nnx.Param, ...)
+      if config.load_parameters_path or config.load_full_state_path:
+        # Cheap one-reduction guard against loading a checkpoint written for the other embedding convention (Gemma).
+        embedding_scale_check.check_embedding_scale_convention(state_params, config)
 
     if config.enable_diloco:
       with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules):
