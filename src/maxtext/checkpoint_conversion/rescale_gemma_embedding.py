@@ -139,11 +139,19 @@ def main() -> None:
   if not args.full_state and output.endswith("/0/items") and "params" in new_tree:
     # Params-only: write through the same path as the HF converters (Orbax CheckpointManager, <base>/0/items), the
     # layout MaxText's `load_parameters_path` loader (Orbax v1, by item name) is known to read.
-    from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=import-outside-toplevel
+    from flax.training import train_state  # pylint: disable=import-outside-toplevel
+    from maxtext.common import checkpointing  # pylint: disable=import-outside-toplevel
 
-    conversion_utils.save_weights_to_checkpoint(
-        output.removesuffix("/0/items"), new_tree["params"], device_count=1, use_ocdbt=True, use_zarr3=True
+    manager = checkpointing.create_orbax_checkpoint_manager(
+        output.removesuffix("/0/items"), True, False, 1, use_ocdbt=True, use_zarr3=True
     )
+    if manager is None:
+      raise RuntimeError("Failed to create Orbax checkpoint manager.")
+    # `new_tree["params"]` is already the Flax collection {"params": weights}, which TrainState.params expects.
+    state = train_state.TrainState(step=0, apply_fn=None, params=new_tree["params"], tx=None, opt_state={})  # type: ignore
+    if not checkpointing.save_checkpoint(manager, 0, state):
+      raise RuntimeError("Checkpoint was not saved.")
+    checkpointing.wait_until_finished(manager)
   else:
     checkpointer.save(output, new_tree)
   print(f"Wrote {args.output}. Train/load it with scale_embedding_at_lookup=true.")
