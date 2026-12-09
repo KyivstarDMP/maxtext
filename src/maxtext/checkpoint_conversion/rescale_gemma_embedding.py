@@ -126,6 +126,12 @@ def main() -> None:
   def _abs(path):  # Orbax requires absolute paths; leave URIs (gs://) untouched.
     return path if "://" in path else os.path.abspath(path)
 
+  output = _abs(args.output)
+  step_dir = os.path.dirname(output)
+  if not args.dry_run and "://" not in output and os.path.exists(step_dir):
+    # Orbax treats an existing step directory as an already-saved step and silently skips the save.
+    raise SystemExit(f"Output step directory already exists: {step_dir}. Remove it or pick a new --output.")
+
   checkpointer = ocp.PyTreeCheckpointer()
   tree = restore_to_host(checkpointer, _abs(args.input))
   new_tree, rescaled = rescale_embedding_tree(tree, full_state=args.full_state)
@@ -135,7 +141,6 @@ def main() -> None:
     print("rescaled", line)
   if args.dry_run:
     return
-  output = _abs(args.output)
   if not args.full_state and output.endswith("/0/items") and "params" in new_tree:
     # Params-only: write through the same path as the HF converters (Orbax CheckpointManager, <base>/0/items), the
     # layout MaxText's `load_parameters_path` loader (Orbax v1, by item name) is known to read.
