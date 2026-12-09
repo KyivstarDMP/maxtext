@@ -135,6 +135,7 @@ class Transformer(nnx.Module):
         dtype=cfg.dtype,
         attend_dtype=jnp.float32 if cfg.logits_dot_in_fp32 else cfg.dtype,  # for logit training stability
         embedding_init=jax.nn.initializers.normal(stddev=1.0),
+        scale_at_lookup=getattr(cfg, "scale_embedding_at_lookup", False),
         config=cfg,
         rngs=rngs,
     )

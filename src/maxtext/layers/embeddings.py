@@ -70,6 +70,7 @@ class Embed(nnx.Module):
       dtype: DType = jnp.float32,
       attend_dtype: None | DType = None,
       embedding_init: Initializer = default_embed_init,
+      scale_at_lookup: bool = False,
       *,
       # Not used in Embed but passed in by nnx.bridge.to_linen.
       # TODO: Remove when bridge no longer needed
@@ -85,6 +86,8 @@ class Embed(nnx.Module):
       dtype: The dtype of the embedding vectors.
       attend_dtype: The dtype for the `attend` method.
       embedding_init: The initializer for the embedding matrix.
+      scale_at_lookup: If True, multiply looked-up embeddings by sqrt(num_features), cast to `dtype` (as HF
+        Gemma does), so the stored table can stay in the unscaled HF convention.
       rngs: The random number generators for initialization.
     """
     self.num_embeddings = num_embeddings
@@ -94,6 +97,7 @@ class Embed(nnx.Module):
     self.cast_input_dtype = cast_input_dtype
     self.dtype = dtype
     self.attend_dtype = attend_dtype
+    self.scale_at_lookup = scale_at_lookup
     embed_weight_dtype = get_weight_dtype(self.config, "token_embedder")
     self.embedding = nnx.Param(
         embedding_init(
@@ -151,7 +155,13 @@ class Embed(nnx.Module):
     else:
       output = embedding.at[inputs].get(out_sharding=out_sharding)
 
-    return output
+    return self._scale_lookup(output)
+
+  def _scale_lookup(self, output: Array) -> Array:
+    """Applies sqrt(num_features) to looked-up rows when `scale_at_lookup` is set (HF casts the scale to the weight dtype)."""
+    if not self.scale_at_lookup:
+      return output
+    return output * jnp.asarray(self.num_features**0.5, dtype=self.dtype)
 
   def embed_single_token(self, token_id: int) -> Array:
     """Returns the [num_features] embedding of one token id, bitwise equal to the row `__call__` returns."""
@@ -162,7 +172,7 @@ class Embed(nnx.Module):
     row = embedding[token_id]
     if self.config.use_iota_embed:
       row = jnp.where(row == 0, jnp.zeros_like(row), row)
-    return row
+    return self._scale_lookup(row)
 
   def attend(self, query: Array, out_sharding: NamedSharding | None = None) -> Array:
     """Attend over the embedding using a query array.
