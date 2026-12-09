@@ -32,6 +32,13 @@ Optimize storage costs and performance with multi-tier usage.
 
 Convenient tools to convert between Hugging Face and MaxText checkpoint.
 :::
+
+:::{grid-item-card} 📐 Gemma embedding convention
+:link: checkpointing_solutions/gemma_embedding_convention
+:link-type: doc
+
+`scale_embedding_at_lookup`: what changed for Gemma 2/3/4 checkpoints and how to migrate old ones.
+:::
 ::::
 
 ```{toctree}
@@ -41,6 +48,7 @@ maxdepth: 1
 ---
 checkpointing_solutions/gcs_checkpointing.md
 checkpointing_solutions/emergency_checkpointing.md
+gemma_embedding_convention.md
 checkpointing_solutions/multi_tier_checkpointing.md
 checkpointing_solutions/convert_checkpoint.md
 ```
