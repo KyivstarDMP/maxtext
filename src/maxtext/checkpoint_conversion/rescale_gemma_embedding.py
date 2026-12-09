@@ -149,7 +149,7 @@ def main() -> None:
       raise RuntimeError("Failed to create Orbax checkpoint manager.")
     # `new_tree["params"]` is already the Flax collection {"params": weights}, which TrainState.params expects.
     state = train_state.TrainState(step=0, apply_fn=None, params=new_tree["params"], tx=None, opt_state={})  # type: ignore
-    if not checkpointing.save_checkpoint(manager, 0, state):
+    if not checkpointing.save_checkpoint(manager, 0, state, force=True):
       raise RuntimeError("Checkpoint was not saved.")
     checkpointing.wait_until_finished(manager)
   else:
