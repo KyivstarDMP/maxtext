@@ -16,6 +16,9 @@
 
 import math
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -250,6 +253,31 @@ class MigrationTest(unittest.TestCase):
     self.assertEqual(len(done), 3)
     np.testing.assert_allclose(new["opt_state"]["mu"]["token_embedder"]["embedding"], table * 8.0, rtol=1e-6)
     np.testing.assert_allclose(new["opt_state"]["nu"]["token_embedder"]["embedding"], table * 64.0, rtol=1e-6)
+
+  def test_restore_checkpoint_saved_on_other_device_count(self):
+    save_script = (
+        "import os,sys;os.environ['XLA_FLAGS']='--xla_force_host_platform_device_count=4';os.environ['JAX_PLATFORMS']='cpu';"
+        "import numpy as np,jax,orbax.checkpoint as ocp;from jax.sharding import Mesh,NamedSharding,PartitionSpec as P;"
+        "m=Mesh(np.array(jax.devices()),('x',));sh=NamedSharding(m,P('x',None));"
+        "e=jax.device_put(np.arange(32*16,dtype=np.float32).reshape(32,16),sh);"
+        "t={'params':{'params':{'token_embedder':{'embedding':e}}},'step':np.int32(3)};"
+        "ocp.PyTreeCheckpointer().save(sys.argv[1],t)"
+    )
+    import orbax.checkpoint as ocp  # pylint: disable=import-outside-toplevel
+
+    with tempfile.TemporaryDirectory() as tmp:
+      src = os.path.join(tmp, "0", "items")
+      subprocess.run([sys.executable, "-c", save_script, src], check=True, capture_output=True)
+      self.assertEqual(jax.device_count(), 1)  # restore topology differs from the 4 saving devices
+      tree = rescale_gemma_embedding.restore_to_host(ocp.PyTreeCheckpointer(), src)
+      new, done = rescale_gemma_embedding.rescale_embedding_tree(tree)
+      self.assertEqual(len(done), 1)
+      expected = np.arange(32 * 16, dtype=np.float32).reshape(32, 16) / 4.0
+      np.testing.assert_allclose(new["params"]["params"]["token_embedder"]["embedding"], expected, rtol=1e-6)
+      out = os.path.join(tmp, "out", "0", "items")
+      ocp.PyTreeCheckpointer().save(out, new)
+      again = rescale_gemma_embedding.restore_to_host(ocp.PyTreeCheckpointer(), out)
+      np.testing.assert_allclose(again["params"]["params"]["token_embedder"]["embedding"], expected, rtol=1e-6)
 
 
 if __name__ == "__main__":

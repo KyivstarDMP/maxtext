@@ -89,6 +89,29 @@ def rescale_embedding_tree(tree: Any, full_state: bool = False, _path: tuple[str
   return new, ["/".join(_path) + f" [{kind}] * {factor:.6g}"]
 
 
+def restore_to_host(checkpointer, path: str):
+  """Restores every array of the checkpoint at `path` onto this process's first device, whatever topology saved it.
+
+  Without explicit restore args Orbax reuses the saved sharding, which fails when the checkpoint was written on another
+  device count (e.g. 16 devices vs 1 CPU). The tree structure and shapes come from the checkpoint metadata.
+  """
+  import jax  # pylint: disable=import-outside-toplevel
+  import orbax.checkpoint as ocp  # pylint: disable=import-outside-toplevel
+
+  sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+  metadata = checkpointer.metadata(path)
+  tree = getattr(metadata, "item_metadata", metadata)
+  tree = getattr(tree, "tree", tree)
+
+  def _args(leaf):
+    if hasattr(leaf, "shape") and hasattr(leaf, "dtype") and leaf.shape is not None:
+      return ocp.ArrayRestoreArgs(restore_type=jax.Array, sharding=sharding)
+    return ocp.RestoreArgs()
+
+  restore_args = jax.tree.map(_args, tree)
+  return checkpointer.restore(path, args=ocp.args.PyTreeRestore(restore_args=restore_args))
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--input", required=True, help="Orbax checkpoint item directory (…/<step>/items).")
@@ -104,7 +127,7 @@ def main() -> None:
     return path if "://" in path else os.path.abspath(path)
 
   checkpointer = ocp.PyTreeCheckpointer()
-  tree = checkpointer.restore(_abs(args.input))
+  tree = restore_to_host(checkpointer, _abs(args.input))
   new_tree, rescaled = rescale_embedding_tree(tree, full_state=args.full_state)
   if not rescaled:
     raise SystemExit("No token_embedder.embedding tensor found; nothing to migrate.")
@@ -112,7 +135,17 @@ def main() -> None:
     print("rescaled", line)
   if args.dry_run:
     return
-  checkpointer.save(_abs(args.output), new_tree)
+  output = _abs(args.output)
+  if not args.full_state and output.endswith("/0/items") and "params" in new_tree:
+    # Params-only: write through the same path as the HF converters (Orbax CheckpointManager, <base>/0/items), the
+    # layout MaxText's `load_parameters_path` loader (Orbax v1, by item name) is known to read.
+    from maxtext.checkpoint_conversion.utils import utils as conversion_utils  # pylint: disable=import-outside-toplevel
+
+    conversion_utils.save_weights_to_checkpoint(
+        output.removesuffix("/0/items"), new_tree["params"], device_count=1, use_ocdbt=True, use_zarr3=True
+    )
+  else:
+    checkpointer.save(output, new_tree)
   print(f"Wrote {args.output}. Train/load it with scale_embedding_at_lookup=true.")
 
 
