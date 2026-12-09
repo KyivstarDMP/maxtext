@@ -737,12 +737,14 @@ class LogitsAndLoss(BaseModel):
       True,
       description="If logits_via_embedding is true, normalize pre-softmax logits.",
   )
-  scale_embedding_at_lookup: bool = Field(
-      False,
+  scale_embedding_at_lookup: bool | None = Field(
+      None,
       description=(
-          "Store the token embedding table unscaled (Hugging Face convention) and multiply looked-up text token "
-          "embeddings by sqrt(emb_dim) in the forward pass. The tied head then does not divide logits by sqrt(emb_dim) "
-          "(normalize_embedding_logits is ignored). Used by Gemma; converters and checkpoints must use the same value."
+          "Token embedding convention. true: the table is stored unscaled (Hugging Face convention) and looked-up text "
+          "token embeddings are multiplied by sqrt(emb_dim) in the forward pass; the tied head then does not divide "
+          "logits by sqrt(emb_dim) (normalize_embedding_logits is ignored). false: legacy sqrt(emb_dim) * W_hf table. "
+          "None (default) resolves to true for Gemma 2/3/4 and false for every other model. Gemma 2/3/4 only. "
+          "Converters and checkpoints must use the same value; a mismatch fails at checkpoint load."
       ),
   )
   skip_embedding_scale_check: bool = Field(
@@ -4421,6 +4423,19 @@ class MaxTextConfig(
     """This method is a no-op because `pyconfig` handles model-specific config loading."""
     return values
 
+  def _resolve_and_validate_scale_embedding_at_lookup(self):
+    """Resolves the default (None -> true for Gemma 2/3/4, false otherwise) and rejects true for other models."""
+    block = getattr(self.decoder_block, "value", self.decoder_block)
+    if self.scale_embedding_at_lookup is None:
+      self.scale_embedding_at_lookup = str(block) in ("gemma2", "gemma3", "gemma4", "gemma4_small")
+    if not self.scale_embedding_at_lookup:
+      return
+    if str(block) not in ("gemma2", "gemma3", "gemma4", "gemma4_small"):
+      raise ValueError(
+          f"scale_embedding_at_lookup=True is only supported for Gemma 2/3/4 (decoder_block gemma2, gemma3, gemma4, "
+          f"gemma4_small), got decoder_block={block!r}. Set scale_embedding_at_lookup=false."
+      )
+
   def _validate_check_vma_is_supported(self):
     """Validates that check_vma is used with supported settings."""
     if not self.check_vma:
@@ -6625,6 +6640,7 @@ class MaxTextConfig(
       )
 
     self._validate_check_vma_is_supported()
+    self._resolve_and_validate_scale_embedding_at_lookup()
     if self.defer_small_all_reduces:
       if not (self.use_ring_of_experts and self.sparse_matmul):
         raise ValueError(

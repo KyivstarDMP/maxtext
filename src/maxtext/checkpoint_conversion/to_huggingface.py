@@ -95,6 +95,7 @@ from maxtext.checkpoint_conversion.utils.utils import (
     print_peak_memory,
     save_adapter_files,
 )
+from maxtext.utils import embedding_scale_check
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
 from maxtext.utils.globals import HF_IDS
@@ -495,6 +496,8 @@ def main(argv: Sequence[str]) -> None:
   start = time.time()
   checkpoint_dict = load_orbax_checkpoint(config)
   max_logging.log(f"Elapse for checkpoint load: {(time.time() - start) / 60:.2f} min")
+  # Exporting with the wrong scale_embedding_at_lookup would write an embedding off by sqrt(hidden_size): fail fast.
+  embedding_scale_check.check_embedding_scale_convention(checkpoint_dict, config)
 
   # Define output directory
   if not config.base_output_directory:

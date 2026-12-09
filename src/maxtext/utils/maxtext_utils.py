@@ -41,6 +41,7 @@ from maxtext.multimodal import processor as mm_processor
 from maxtext.trainers.diloco import diloco
 from maxtext.trainers.diloco import utils as diloco_utils
 from maxtext.utils import elastic_utils
+from maxtext.utils import embedding_scale_check
 from maxtext.utils import gcs_utils
 from maxtext.utils import max_logging
 from maxtext.utils import max_utils
@@ -1657,6 +1658,8 @@ def setup_decode_state(config, mesh, checkpoint_manager, init_state_fn):
           config.checkpoint_storage_use_ocdbt,
           config.checkpoint_storage_use_zarr3,
       )
+    # Fail fast on a checkpoint written for the other Gemma embedding convention.
+    embedding_scale_check.check_embedding_scale_convention(params, config)
     state = init_decode_state(None, params)
 
   state = max_utils.unbox_logicallypartioned(state)
@@ -1834,6 +1837,11 @@ def setup_initial_state(
         # DiLoCo branch: The restored checkpoint for DiLoCo is already a complete DiLoCoTrainState
         # (containing inner_state, outer_opt_state, params, step) rather than a bare parameter mapping.
         state = overlay
+
+  if was_restored:
+    # Covers resume from the run's own checkpoints, load_parameters_path and load_full_state_path: fail fast on a
+    # checkpoint written for the other Gemma embedding convention instead of silently mis-scaling the embedding.
+    embedding_scale_check.check_embedding_scale_convention(state, config)
 
   if config.enable_diloco:
     state = diloco_utils.setup_diloco_initial_state(

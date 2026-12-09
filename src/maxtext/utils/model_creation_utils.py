@@ -54,6 +54,7 @@ from maxtext.integration.vllm.convert_utils import _partition_size
 from maxtext.layers import nnx_wrappers
 from maxtext.layers import quantizations
 from maxtext.models import models
+from maxtext.utils import embedding_scale_check
 from maxtext.utils import max_logging
 from maxtext.utils import maxtext_utils, maxtext_utils_nnx, sharding
 import numpy as np
@@ -1241,6 +1242,8 @@ def from_pretrained(
               f"Checkpoint '{config.load_parameters_path}' has no value for {len(unrestored)} model "
               f"variables: {unrestored[:5]}"
           )
+        # Fail fast on a checkpoint written for the other Gemma embedding convention.
+        embedding_scale_check.check_embedding_scale_convention(nnx.state(model, nnx.Param), config)
       else:
         raise ValueError(
             f"Checkpoint restore from '{config.load_parameters_path}' yielded no parameters. "

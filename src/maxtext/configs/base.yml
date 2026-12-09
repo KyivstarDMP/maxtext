@@ -225,14 +225,17 @@ mlp_activations_limit: -1.0
 dropout_rate: 0.0
 logits_via_embedding: false
 normalize_embedding_logits: true  # whether to normalize pre-softmax logits if logits_via_embedding is true
-# If true, the token embedding table is stored in the Hugging Face convention (unscaled) and the looked-up text token embeddings are
-# multiplied by sqrt(emb_dim) in the forward pass (Gemma 2/3/4 convention; the Gemma 4 per-layer embedding table already works this way).
-# With the default (false) the converters store sqrt(emb_dim) * W_hf, which makes AdamW update the shared embedding ~sqrt(emb_dim)x (or more)
-# more slowly than HF. When true, the tied head must not divide the logits by sqrt(emb_dim), so `normalize_embedding_logits` is ignored.
-# Checkpoints are NOT interchangeable between the two conventions: convert from HF with this flag set, or migrate an existing checkpoint with
-# `python -m maxtext.checkpoint_conversion.rescale_gemma_embedding`.
-scale_embedding_at_lookup: false
-# Skip the load-time sanity check that the embedding table matches the `scale_embedding_at_lookup` convention (Gemma only).
+# Token embedding convention (Gemma 2/3/4 only).
+# true:  the table is stored as in Hugging Face (unscaled) and looked-up token embeddings are multiplied by sqrt(emb_dim) in the
+#        forward pass, like HF Gemma; the tied head then does not divide logits by sqrt(emb_dim) (`normalize_embedding_logits` is ignored).
+# false: legacy convention. Converters store sqrt(emb_dim) * W_hf and the tied head divides logits by sqrt(emb_dim). The forward pass is
+#        identical, but AdamW updates the larger stored table ~sqrt(emb_dim)x (in practice ~100x) more slowly than in HF.
+# null (default): true for Gemma 2/3/4, false for every other model (true is rejected for non-Gemma models). New Gemma conversions and
+# runs therefore use the HF convention. Checkpoints are NOT interchangeable between the conventions; loading one with the other value
+# fails with an error. For a Gemma checkpoint made before this default either pass scale_embedding_at_lookup=false, or migrate it once
+# with `python -m maxtext.checkpoint_conversion.rescale_gemma_embedding` (see docs/guides/checkpointing_solutions/gemma_embedding_convention.md).
+scale_embedding_at_lookup: null
+# Skip the load-time check that the stored embedding table matches `scale_embedding_at_lookup` (Gemma 2/3/4). Do not set unless sure.
 skip_embedding_scale_check: false
 logits_dot_in_fp32: false  # whether to use fp32 in logits_dense or shared_embedding dot product for stability
 cast_logits_to_fp32: true # whether to cast the logits to fp32. the higher precision is generally beneficial, but it can vary slightly.

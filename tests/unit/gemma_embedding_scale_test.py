@@ -225,14 +225,56 @@ class GuardTest(unittest.TestCase):
     embedding_scale_check.check_embedding_scale_convention(self._params(1.5), self._cfg(False))
 
   def test_inconsistent_raises(self):
-    with self.assertRaisesRegex(ValueError, "pre-scaled"):
+    with self.assertRaisesRegex(ValueError, "legacy convention"):
       embedding_scale_check.check_embedding_scale_convention(self._params(1.5), self._cfg(True))
-    with self.assertRaisesRegex(ValueError, "unscaled"):
+    with self.assertRaisesRegex(ValueError, "stored unscaled"):
       embedding_scale_check.check_embedding_scale_convention(self._params(0.03), self._cfg(False))
 
   def test_override_and_non_gemma(self):
     embedding_scale_check.check_embedding_scale_convention(self._params(1.5), self._cfg(True, skip=True))
     embedding_scale_check.check_embedding_scale_convention(self._params(1.5), self._cfg(True, block="llama2"))
+    embedding_scale_check.check_embedding_scale_convention(self._params(0.03), self._cfg(False, block="gemma"))
+
+  def test_train_state_reads_model_not_optimizer_moments(self):
+    # A restored train state also holds Adam moments under the same token_embedder/embedding path; only the model
+    # weights decide. The moments here would look "pre-scaled" if they were read.
+    weights = self._params(0.03)["params"]
+    moments = {"mu": {"token_embedder": {"embedding": jnp.full((32, 16), 5.0)}}}
+    state = {"model": weights, "optimizer": {"opt_state": moments}}
+    embedding_scale_check.check_embedding_scale_convention(state, self._cfg(True))
+    with self.assertRaisesRegex(ValueError, "stored unscaled"):
+      embedding_scale_check.check_embedding_scale_convention(state, self._cfg(False))
+
+
+class ConfigDefaultsTest(unittest.TestCase):
+  """The HF convention is the default for Gemma 2/3/4 only; the legacy value stays selectable; elsewhere true is rejected."""
+
+  def _load(self, model_name, **kw):
+    return pyconfig.initialize(
+        ["", os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")],
+        model_name=model_name,
+        run_name="gemma_embedding_scale_defaults_test",
+        enable_checkpointing=False,
+        skip_jax_distributed_system=True,
+        scan_layers=False,
+        **kw,
+    )
+
+  def test_gemma_model_configs_default_true(self):
+    for name in ("gemma2-2b", "gemma3-4b", "gemma4-e2b", "gemma4-26b"):  # one per decoder block
+      with self.subTest(model=name):
+        self.assertTrue(self._load(name).scale_embedding_at_lookup)
+
+  def test_legacy_value_still_selectable(self):
+    # A plain override, no override_model_config needed: this is what users of pre-existing checkpoints set.
+    for name in ("gemma2-2b", "gemma4-e2b"):
+      with self.subTest(model=name):
+        self.assertFalse(self._load(name, scale_embedding_at_lookup=False).scale_embedding_at_lookup)
+
+  def test_base_default_false_and_rejected_for_other_models(self):
+    self.assertFalse(self._load("default").scale_embedding_at_lookup)
+    with self.assertRaisesRegex(ValueError, "only supported for Gemma 2/3/4"):
+      self._load("default", scale_embedding_at_lookup=True)
 
 
 class MigrationTest(unittest.TestCase):

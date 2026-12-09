@@ -27,25 +27,40 @@ import jax.numpy as jnp
 MAX_RMS_UNSCALED = 0.3
 MIN_RMS_SCALED = 0.1
 
-_GEMMA_BLOCKS = ("gemma", "gemma2", "gemma3", "gemma4", "gemma4_small")
+_GEMMA_BLOCKS = ("gemma2", "gemma3", "gemma4", "gemma4_small")
+
+
+def _model_part(tree):
+  """Returns the model weights of a restored train state (skips optimizer moments, which hold same-named leaves)."""
+  for key in ("model", "params"):
+    try:
+      if key in tree:
+        return tree[key]
+    except TypeError:
+      pass
+    if hasattr(tree, key) and not callable(getattr(tree, key)):
+      return getattr(tree, key)
+  return tree
 
 
 def embedding_rms(params) -> float | None:
-  """Returns the element RMS of `token_embedder.embedding` found anywhere in the `params` pytree (None if absent)."""
-  leaves, _ = jax.tree_util.tree_flatten_with_path(params)
+  """Returns the element RMS of `token_embedder.embedding` found in the model part of `params` (None if absent)."""
+  leaves, _ = jax.tree_util.tree_flatten_with_path(_model_part(params))
   for path, leaf in leaves:
     names = [str(getattr(k, "key", getattr(k, "name", k))) for k in path]
-    if "token_embedder" in names and "embedding" in names:
+    if "token_embedder" in names and "embedding" in names and not any(n in ("mu", "nu", "opt_state") for n in names):
       table = leaf.value if hasattr(leaf, "value") else leaf
+      if isinstance(table, jax.ShapeDtypeStruct):
+        return None
       return float(jnp.sqrt(jnp.mean(jnp.square(jnp.asarray(table, jnp.float32)))))
   return None
 
 
 def check_embedding_scale_convention(params, config) -> None:
-  """Raises ValueError when the loaded embedding table does not match `config.scale_embedding_at_lookup`.
+  """Raises ValueError when a loaded Gemma 2/3/4 embedding table does not match `config.scale_embedding_at_lookup`.
 
-  Call once after a checkpoint was loaded (not for random init, whose table has RMS 1). No-op for non-Gemma models
-  or when `skip_embedding_scale_check` is set.
+  Call after every checkpoint load (training restore and resume, params-only load, decode, export), not after random
+  init. Accepts a params pytree or a whole train state. No-op for other models or with `skip_embedding_scale_check`.
   """
   if getattr(config, "skip_embedding_scale_check", False):
     return
@@ -56,16 +71,22 @@ def check_embedding_scale_convention(params, config) -> None:
   if rms is None:
     return
   at_lookup = bool(getattr(config, "scale_embedding_at_lookup", False))
+  migrate = (
+      "python -m maxtext.checkpoint_conversion.rescale_gemma_embedding --input <old_ckpt>/<step>/items "
+      "--output <new_ckpt>/<step>/items  (add --full-state for a full training state)"
+  )
   if at_lookup and rms > MAX_RMS_UNSCALED:
     raise ValueError(
-        f"scale_embedding_at_lookup=True but the loaded token embedding has element RMS {rms:.3g} (> {MAX_RMS_UNSCALED}), "
-        "which looks like a pre-scaled (sqrt(emb_dim) * W_hf) table. Forward would scale it by sqrt(emb_dim) again. "
-        "Migrate the checkpoint with `python -m maxtext.checkpoint_conversion.rescale_gemma_embedding`, re-convert from HF "
-        "with this flag, or set skip_embedding_scale_check=true to override."
+        f"Gemma embedding convention mismatch: scale_embedding_at_lookup=true, but the loaded token embedding has "
+        f"element RMS {rms:.3g} (> {MAX_RMS_UNSCALED}), i.e. it was written in the legacy convention "
+        "(sqrt(emb_dim) * W_hf, made before scale_embedding_at_lookup became the Gemma default). Loading it would scale "
+        "every embedding by sqrt(emb_dim) twice. Either keep using it as is with scale_embedding_at_lookup=false, or "
+        f"migrate it once: {migrate}. See docs/guides/checkpointing_solutions/gemma_embedding_convention.md."
     )
   if not at_lookup and rms < MIN_RMS_SCALED:
     raise ValueError(
-        f"scale_embedding_at_lookup=False but the loaded token embedding has element RMS {rms:.3g} (< {MIN_RMS_SCALED}), "
-        "which looks like an unscaled HF-convention table. Set scale_embedding_at_lookup=true for this checkpoint, or "
-        "set skip_embedding_scale_check=true to override."
+        f"Gemma embedding convention mismatch: scale_embedding_at_lookup=false, but the loaded token embedding has "
+        f"element RMS {rms:.3g} (< {MIN_RMS_SCALED}), i.e. it is stored unscaled (HF convention). Loading it would "
+        "drop the sqrt(emb_dim) factor. Set scale_embedding_at_lookup=true (the Gemma 2/3/4 default). "
+        "See docs/guides/checkpointing_solutions/gemma_embedding_convention.md."
     )
