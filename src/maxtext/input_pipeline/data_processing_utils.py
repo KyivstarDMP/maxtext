@@ -50,8 +50,10 @@ def validate_sft_chat_template_capabilities(chat_template: str | None, chat_temp
 
 
 def parse_and_keep_features(dataset, config, data_columns, tokenize, scalar_bool_columns=()):
-  """Parse arrayrecord features or keep specified columns for other formats."""
-  if config.grain_file_type in ("arrayrecord", "tfrecord"):
+  """Parse serialized (arrayrecord / tfrecord) features, or keep the specified columns of already-decoded rows."""
+  # Synthetic rows are generated decoded; `grain_file_type` describes files and does not apply to them.
+  serialized = config.dataset_type != "synthetic" and config.grain_file_type in ("arrayrecord", "tfrecord")
+  if serialized:
     dataset = dataset.map(input_pipeline_utils.ParseFeatures(data_columns, tokenize))
     dataset = dataset.map(
         input_pipeline_utils.NormalizeFeatures(data_columns, tokenize, scalar_bool_columns=scalar_bool_columns)
@@ -75,6 +77,7 @@ def _build_tokenizer_cached(
     add_eos,
     hf_access_token,
     tokenizer_revision=None,
+    trust_remote_code=False,
 ):
   """Build a tokenizer once per distinct configuration, then reuse it.
 
@@ -92,6 +95,7 @@ def _build_tokenizer_cached(
       add_eos,
       hf_access_token,
       tokenizer_revision,
+      trust_remote_code=trust_remote_code,
   )
 
 
@@ -108,6 +112,7 @@ def get_tokenizer_and_pad_id(
       eos,
       config.hf_access_token,
       getattr(config, "tokenizer_revision", "") or None,
+      trust_remote_code=getattr(config, "tokenizer_trust_remote_code", False),
   )
   if tokenizer_model.pad_id is not None:
     pad_id = tokenizer_model.pad_id
@@ -132,24 +137,27 @@ def validate_and_configure_sft_columns(data_columns, tokenizer_model, chat_templ
   )
 
 
-def get_local_batch_size(config):
+def get_local_batch_size(config, *, is_eval: bool = False) -> int:
   """Computes local batch size based on process count and expansion factor."""
   if config.elastic_enabled:
-    batch_size = elastic_utils.get_local_batch_size(config)
+    batch_size = elastic_utils.get_local_batch_size(config, is_eval=is_eval)
   else:
-    batch_size = config.global_batch_size_to_load // jax.process_count()
+    global_batch_size = config.global_batch_size_to_load_eval if is_eval else config.global_batch_size_to_load
+    batch_size = global_batch_size // jax.process_count()
   if config.expansion_factor_real_data > 1:
     # global_batch_size_to_load has been expanded in pyconfig.py when expansion_factor_real_data > 1.
     # But when using Grain, we want to keep the batch_size consistent with that in the checkpoint.
     # We revert the batch_size expansion here, but load multiple batches per step in multihost_dataloading.py.
     batch_size = int(batch_size // config.expansion_factor_real_data)
-  return batch_size
+  return int(batch_size)
 
 
-def format_and_batch(dataset, config, batch_size, pad_id, data_columns, tokenizer_model, shift=True):
+def format_and_batch(
+    dataset, config, batch_size, pad_id, data_columns, tokenizer_model, shift=True, elastic: bool = False
+):
   """Packs or pads the dataset, batches it, and optionally shifts tokens for next-token prediction.
 
-  When `config.grain_use_elastic_iterator` is True, batching is skipped
+  When `elastic` is True, batching is skipped
   (ElasticIterator performs it internally) and, if `shift=True`, the shift is
   applied pre-batch on axis 0, which is equivalent to a post-batch axis=1 shift.
 
@@ -202,7 +210,7 @@ def format_and_batch(dataset, config, batch_size, pad_id, data_columns, tokenize
   else:
     dataset = dataset.map(input_pipeline_utils.PadOrTrimToMaxLength(config.max_target_length, pad_id))
 
-  if config.grain_use_elastic_iterator:
+  if elastic:
     # ElasticIterator batches internally, so return the pre-batch dataset.
     if shift:
       dataset = dataset.map(input_pipeline_utils.ShiftData(ignored_ids=[pad_id], axis=0))
@@ -215,9 +223,11 @@ def format_and_batch(dataset, config, batch_size, pad_id, data_columns, tokenize
   return dataset
 
 
-def apply_multiprocessing_and_prefetch(dataset, config, grain_worker_count, grain_per_worker_buffer_size):
+def apply_multiprocessing_and_prefetch(
+    dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic: bool = False
+):
   """Applies multiprocessing and prefetching configurations to the dataset."""
-  if config.grain_use_elastic_iterator:
+  if elastic:
     # ElasticIterator applies multiprocessing itself.
     return dataset
   multiprocessing_options = (

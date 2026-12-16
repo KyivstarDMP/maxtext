@@ -52,6 +52,7 @@ def _owner(tokens):
 
 def _config(packing, truncate, workers=0):
   return SimpleNamespace(
+      dataset_type="grain",
       grain_file_type="arrayrecord",
       is_offline_distillation=False,
       use_truncation=truncate,

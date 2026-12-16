@@ -1,4 +1,4 @@
-# Copyright 2023–2025 Google LLC
+# Copyright 2023–2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,4 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Wan 2.1 Text-to-Video 14B Configuration Scaffolding.
+# Wan 2.1 Text-to-Video 14B Configuration (nested schema matching `DiffusionConfig`).
+
+defaults:
+  - wan
+  - _self_
+
+pipeline:
+  pretrained_model_name_or_path: 'Wan-AI/Wan2.1-T2V-14B-Diffusers'
+  model_name: wan2.1
+  model_type: 'T2V'
+  # `model_type`s the pipeline implements for this model; others fail fast in sample.py. The T2V checkpoint has no
+  # image encoder and 16 input channels; Wan 2.1 I2V uses its own checkpoint (wan2.1-i2v-14b-480p.yml).
+  supported_types: ['T2V']
+  prompt: "A cat and a dog baking a cake together in a kitchen. The cat is carefully measuring flour, while the dog is stirring the batter with a wooden spoon. The kitchen is cozy, with sunlight streaming through the window."
+  prompt_2: "A cat and a dog baking a cake together in a kitchen. The cat is carefully measuring flour, while the dog is stirring the batter with a wooden spoon. The kitchen is cozy, with sunlight streaming through the window."
+  height: 720
+  width: 1280
+  fps: 16
+
+transformer:
+  # Architecture used when training from scratch (no checkpoint_directory). Values: Wan2.1-T2V-14B.
+  num_attention_heads: 40
+  ffn_dim: 13824
+  num_layers: 40
+
+scheduler:
+  flow_shift: 5.0
