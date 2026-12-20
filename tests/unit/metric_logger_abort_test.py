@@ -534,6 +534,7 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
         enable_wandb=False,
         enable_mllog=False,
     )
+    logger.enable_wandb = False
     logger.metadata = {
         MetadataKey.PER_DEVICE_TFLOPS: 10.0,
         MetadataKey.PER_DEVICE_TOKENS: 100.0,
