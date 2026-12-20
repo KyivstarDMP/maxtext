@@ -1710,6 +1710,20 @@ class MoEGeneral(BaseModel):
       False,
       description="Log the per-MoE-layer fraction of routed tokens dropped by the ragged buffer at the first step.",
   )
+  moe_routing_metrics: bool = Field(False, description="Collect per-layer Gemma 4 expert load and router diagnostics.")
+  moe_routing_metrics_interval: PositiveInt = Field(
+      100, description="Steps between router score samples. Load is continuous."
+  )
+  moe_gradient_metrics: bool = Field(False, description="Measure Gemma 4 expert updates, gradients and branch outputs.")
+  moe_gradient_metrics_interval: PositiveInt = Field(100, description="Steps between expert update measurements.")
+  moe_reference_metrics: bool = Field(
+      False, description="Compare Gemma 4 routes to the initial checkpoint on a fixed batch."
+  )
+  moe_reference_metrics_interval: PositiveInt = Field(1000, description="Steps between fixed-batch routing comparisons.")
+  moe_reference_batch_path: str = Field(
+      "", description="Local or GCS NPZ containing the fixed tokenized reference batch."
+  )
+  moe_metrics_log_interval: PositiveInt = Field(100, description="Training steps per routing statistics window.")
   warmup_programs_in_init: bool = Field(
       False,
       description=(
@@ -7819,6 +7833,29 @@ class MaxTextConfig(
       if unsupported:
         raise ValueError(f"moe_exclude_padding_from_routing=True is not supported with {setting}.")
 
+  def validate_moe_metrics(self):
+    """Check the model and dispatch paths instrumented by pretraining diagnostics."""
+    if not (self.moe_routing_metrics or self.moe_gradient_metrics or self.moe_reference_metrics):
+      return
+    if self.decoder_block != DecoderBlockType.GEMMA4 or not 0 < self.num_experts_per_tok < self.num_experts:
+      raise ValueError("MoE diagnostics require a Gemma 4 MoE with 0 < num_experts_per_tok < num_experts.")
+    for name in (
+        "enable_batch_split",
+        "use_batch_split_schedule",
+        "te_moe_block",
+        "use_random_routing",
+        "enable_diloco",
+        "use_m3_model",
+        "use_lineage",
+        "using_pipeline_parallelism",
+    ):
+      if getattr(self, name):
+        raise ValueError(f"MoE diagnostics require deterministic Gemma 4 NNX routing without {name}.")
+    if self.compiled_trainstep_file:
+      raise ValueError("MoE diagnostics require a freshly compiled train step.")
+    if self.moe_reference_metrics and not self.moe_reference_batch_path:
+      raise ValueError("moe_reference_metrics requires moe_reference_batch_path pointing to a fixed NPZ batch.")
+
   def validate_moe_log_max_load_ratio(self):
     """Validates that moe_log_max_load_ratio is used with the ring-of-experts ragged path."""
     if self.moe_log_max_load_ratio and not (
@@ -10550,6 +10587,7 @@ class MaxTextConfig(
       self.validate_moe_dropless_fallback()
       self.validate_moe_log_max_load_ratio()
       self.validate_moe_tc_ragged_sort()
+    self.validate_moe_metrics()
     self.validate_moe_exclude_padding_from_routing()
     _validate_moe_unsliced_prefused_wi(self)
     self.validate_num_moe_emb_chunks()

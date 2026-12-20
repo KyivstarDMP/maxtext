@@ -26,6 +26,7 @@ from flax import nnx
 from typing import Optional, Any
 
 from maxtext.common.common_types import Config, AttentionType, MODEL_MODE_PREFILL, ShardMode, UntrainableParam
+from maxtext.common import moe_metrics
 from maxtext.layers import initializers
 from maxtext.layers import moe
 from maxtext.layers import nnx_scan
@@ -178,6 +179,7 @@ class Gemma4MoE(nnx.Module):
       forced_routed_experts: jax.Array | None = None,
       token_mask: jax.Array | None = None,
       model_mode: str | None = None,
+      diagnostic_segments: jax.Array | None = None,
   ) -> tuple[jax.Array, Optional[jax.Array], Optional[jax.Array]]:
     shared_experts = self.moe_block.shared_experts(
         inputs, intermediate_sharding=intermediate_sharding, out_sharding=out_sharding
@@ -209,6 +211,10 @@ class Gemma4MoE(nnx.Module):
     else:
       gate_inputs = unscaled_norm * root_size * router_scale
 
+    sample = self.moe_block.routed_moe.diagnostic_sample
+    diagnostic_mask = None
+    if sample:
+      diagnostic_mask = diagnostic_segments != 0 if diagnostic_segments is not None else jnp.ones(inputs.shape[:2], bool)
     # 3. Pass both to routed_moe
     routed_experts, load_balance_loss, moe_bias_updates = self.moe_block.routed_moe(
         routed_inputs,
@@ -217,8 +223,13 @@ class Gemma4MoE(nnx.Module):
         forced_routed_experts=forced_routed_experts,
         token_mask=token_mask,
         model_mode=model_mode,
+        diagnostic_mask=diagnostic_mask,
     )
     routed_experts = self.post_feedforward_layernorm_2(routed_experts, out_sharding=out_sharding)
+    if sample & moe_metrics.Sample.GRADIENT:
+      for name, output in (("routed_sq", routed_experts), ("shared_sq", shared_experts)):
+        squared = jnp.square(jax.lax.stop_gradient(output).astype(jnp.float32))
+        self.sow(nnx.Intermediate, "moe_diag_" + name, jnp.sum(jnp.where(diagnostic_mask[..., None], squared, 0)))
 
     return routed_experts + shared_experts, load_balance_loss, moe_bias_updates
 
@@ -476,6 +487,7 @@ class Gemma4DecoderLayer(nnx.Module):
           forced_routed_experts=forced_routed_experts,
           token_mask=moe.routing_token_mask(cfg, decoder_segment_ids, model_mode),
           model_mode=model_mode,
+          diagnostic_segments=decoder_segment_ids,
       )
       if self.config.load_balance_loss_weight > 0.0 and load_balance_loss is not None:
         self.sow(nnx.Intermediate, "moe_lb_loss", load_balance_loss)

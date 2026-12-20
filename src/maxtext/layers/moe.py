@@ -36,6 +36,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from maxtext.common import common_types as ctypes
+from maxtext.common import moe_metrics
 from maxtext.common.common_types import ShardMode
 from maxtext.configs.types import A2A_QUANT_FORMATS, A2A_QUANT_SUPPORTED, parse_a2a_quant_method
 from maxtext.kernels import megablox as mblx
@@ -2436,6 +2437,9 @@ def _ep_combine_bwd_all_gather_sc(
 class RoutedMoE(nnx.Module):
   """Implements a routed MoE block."""
 
+  # Static metadata on the sampled training graph only. Never a checkpoint leaf.
+  diagnostic_sample = moe_metrics.Sample.OFF
+
   @property
   def num_experts(self) -> int:
     # Keep live-config fallback when un-overridden (e.g., tests mutating layer.config.num_experts).
@@ -3465,9 +3469,11 @@ class RoutedMoE(nnx.Module):
       if per_expert_scale is not None and not (
           self.config.model_call_mode == "inference" and self.config.fuse_expert_scales
       ):
+        # The observer, like batch splitting, selects on the global sharded batch outside shard_map.
         topk_spec = (
             getattr(getattr(jax.typeof(top_k_indices), "sharding", None), "spec", None)
-            if self.config.shard_mode == ShardMode.EXPLICIT and getattr(self.config, "enable_batch_split", False)
+            if self.config.shard_mode == ShardMode.EXPLICIT
+            and (getattr(self.config, "enable_batch_split", False) or self.diagnostic_sample)
             else None
         )
         if topk_spec is not None and any(ax is not None for ax in topk_spec):
@@ -5299,7 +5305,9 @@ class RoutedMoE(nnx.Module):
     # Debug only: the shard_map gets a 5th (max_load_ratio) output only when requested, so the
     # default shard_map signature is unchanged. Stub configs in tests may lack the field.
     log_max_load_ratio = getattr(self.config, "moe_log_max_load_ratio", False)
-    log_dropped_frac = bool(getattr(self.config, "log_moe_dropped_frac", False))
+    log_dropped_frac = bool(
+        getattr(self.config, "log_moe_dropped_frac", False) or self.diagnostic_sample & moe_metrics.Sample.LOAD
+    )
 
     def global_dropped_frac(dropped_in_slice, routed_in_slice):
       """Dropped-token fraction over the full batch, replicated across every active routing and EP axis.
@@ -8977,6 +8985,10 @@ class RoutedMoE(nnx.Module):
         dispatch_mask, combine_mask = self.generate_masks(
             top_k_indices, weights  # pylint: disable=undefined-variable,possibly-used-before-assignment
         )
+        if self.diagnostic_sample & moe_metrics.Sample.LOAD:
+          requested = jnp.sum(valid_expert_mask(top_k_indices, self.num_experts))
+          fraction = (requested - jnp.sum(dispatch_mask)) / jnp.maximum(requested, 1)
+          self.sow(nnx.Intermediate, "moe_dropped_frac", fraction[None])
         mask_axes = (
             "activation_batch_moe",
             "activation_norm_length_moe",
@@ -9231,7 +9243,7 @@ class RoutedMoE(nnx.Module):
             weights,
             precision=matmul_precision,
         ).astype(self.dtype)
-      if bool(getattr(self.config, "log_moe_dropped_frac", False)):
+      if getattr(self.config, "log_moe_dropped_frac", False) or self.diagnostic_sample & moe_metrics.Sample.LOAD:
         self.sow(nnx.Intermediate, "moe_dropped_frac", jnp.zeros((1,), dtype=jnp.float32))
       return output, lb_loss, bias_updates
 
@@ -9589,6 +9601,7 @@ class RoutedMoE(nnx.Module):
       moe_qwag_weight_amax: tuple[jax.Array, jax.Array, jax.Array] | None = None,
       model_mode: str | None = None,
       image_mask: jax.Array | None = None,
+      diagnostic_mask: jax.Array | None = None,
   ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Executes the routed MoE block.
 
@@ -9608,6 +9621,7 @@ class RoutedMoE(nnx.Module):
       model_mode: One of the `common_types.MODEL_MODE_*` values, if the caller knows it. Only
         `moe_fold_expert_scale_into_wo` reads it: the fold applies only for MODEL_MODE_TRAIN.
       image_mask: Optional boolean mask selecting `bias_vl` instead of `bias` on image tokens.
+      diagnostic_mask: Real input positions for measurements only, independent of capacity and routing.
 
     Returns:
       A tuple containing the MoE output, the load balance loss (if applicable),
@@ -9691,6 +9705,22 @@ class RoutedMoE(nnx.Module):
     gate_logits, pre_bias_logits = (
         self.gate(routing_inputs, image_mask=image_mask) if image_mask is not None else self.gate(routing_inputs)
     )
+    if self.diagnostic_sample:
+      # The sparse dispatch selects inside shard_map, sometimes after token replication. Observe
+      # the same deterministic selector here on the original global batch, without changing its VJP.
+      scores = jax.lax.stop_gradient(gate_logits)
+      combine, ids = self.get_topk(
+          scores,
+          pre_bias_logits,
+          forced_routed_experts=forced_routed_experts,
+          token_mask=token_mask,
+          fold_expert_scale=not bool(self.diagnostic_sample & moe_metrics.Sample.GRADIENT),
+      )
+      stats = moe_metrics.route_stats(
+          self.diagnostic_sample, scores, ids, jax.lax.stop_gradient(combine), diagnostic_mask
+      )
+      for name, value in stats.items():
+        self.sow(nnx.Intermediate, "moe_diag_" + name, value)
 
     is_fused_moe_path = cfg.attention in ("vllm_rpa", "vllm_batched_rpa") and not self.is_hash_routing
     if is_fused_moe_path and image_mask is not None:

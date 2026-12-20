@@ -16,6 +16,63 @@
 
 # Features and diagnostics
 
+## Gemma 4 MoE diagnostics during continued pretraining
+
+The NNX pretraining loop exposes three independent metric groups for `gemma4-26b`. All are off by default. To enable all three, add these overrides to your training command and supply the fixed probe described below.
+
+```sh
+moe_routing_metrics=true moe_metrics_log_interval=100 \
+moe_routing_metrics_interval=100 \
+moe_gradient_metrics=true moe_gradient_metrics_interval=100 \
+moe_reference_metrics=true moe_reference_metrics_interval=1000 \
+moe_reference_batch_path=gs://YOUR_BUCKET/probes/held_out.npz
+```
+
+Intervals count completed training steps. For example, the first 100-step window ends at zero-based step 99. The logger reports the mean over decoder layers, the median, the worst value and its zero-based layer index, and individual values under `/layer_000`, `/layer_001` and so on. For agreement, entropy, probability mass and margin, the worst value is the minimum. Other metrics use the maximum. TensorBoard and W&B show layer-by-expert matrices as images. JSON metrics retain the numeric matrices.
+
+### P0 · Routing and dispatch
+
+With `moe_routing_metrics=true`, MaxText counts valid, pre-capacity assignments at every step, excluding padding. It reuses the deterministic routing rule on detached gate scores before dispatch can replicate tokens. Counts sum across microbatches and steps before the logger computes utilization. A restart starts a new window. A final short window is flushed at the configured last step.
+
+- `learning/moe_expert_token_counts` records one assignment per selected expert. With ordinary top-8 routing, each row sums to eight times the number of real input tokens.
+- `learning/moe_expert_load_cv`, `learning/moe_expert_max_load_ratio`, `learning/moe_expert_load_entropy` and `learning/moe_inactive_expert_fraction` report population standard deviation divided by mean load, maximum divided by mean, entropy divided by log expert count, and the fraction with zero assignments.
+- `learning/moe_dropped_assignment_fraction` measures physical dispatch loss. It averages the dispatch fractions across chunks, microbatches and steps. Padding can consume capacity when training routes it. A successful dropless replay replaces the failed attempt.
+- Every `moe_routing_metrics_interval` steps, the logger samples `learning/moe_router_entropy` (normalized), `learning/moe_topk_probability_mass` (before renormalization), `learning/moe_topk_margin` (the gap between the kth and next **logits**) and `learning/moe_router_logits_rms`. These use real input positions from sampled batches only. A window without a sample omits these fields.
+
+The existing `learning/moe_lb_loss` remains the weighted contribution to training loss. The diagnostics add no loss terms.
+
+### P1 · Drift from the starting checkpoint
+
+Save a small, fixed validation batch after tokenization and packing. Each required array is int32 with shape `[batch, sequence]`. Segment ID zero denotes padding. Choose dimensions compatible with the evaluation mesh and attention kernel. Optional boolean arrays named `mask_<name>` select positions for separate reports in the same forward pass. For example, if each row has a language label, prepare the file with NumPy.
+
+```python
+import numpy as np
+
+tokens = np.asarray(batch["inputs"], dtype=np.int32)
+uk = np.broadcast_to(np.asarray(row_languages)[:, None] == "uk", tokens.shape)
+en = np.broadcast_to(np.asarray(row_languages)[:, None] == "en", tokens.shape)
+np.savez(
+    "held_out.npz",
+    inputs=tokens,
+    inputs_position=np.asarray(batch["inputs_position"], dtype=np.int32),
+    inputs_segmentation=np.asarray(batch["inputs_segmentation"], dtype=np.int32),
+    mask_uk=uk,
+    mask_en=en,
+)
+```
+
+Make the NPZ accessible to every host. The first forward pass runs before the first update with dropout disabled. MaxText saves the seed expert IDs and full FP32 probabilities under `metrics_dir/moe_reference_<digest>.npz`. Keep this file with the run. A restart requires the matching cache and the same probe. The replicated reference uses about `4 × layers × batch × sequence × (experts + k)` bytes per device, including padded positions.
+
+At each probe step, a read-only forward pass after the update compares routes at identical positions. It consumes neither training nor evaluation iterator batches. `eval/moe_top1_match_fraction` and `eval/moe_topk_overlap` measure agreement and mean set intersection divided by k. `eval/moe_js_divergence` uses full distributions in nats. `eval/moe_topk_load_l1` compares normalized assignment counts and ranges from 0 to 2. Named subsets appear under keys such as `eval/moe_topk_overlap/uk`.
+
+### P2 · Gradients, updates and branch outputs
+
+On sampled training steps, `learning/moe_router_grad_rms`, `learning/moe_shared_expert_grad_rms` and `learning/moe_expert_grad_rms` use accumulated gradients before clipping. `learning/moe_expert_update_ratio` divides the L2 norm of the actual routed weight change by the previous weight norm. `learning/moe_expert_combine_weight_mass` sums absolute selected weights after expert scaling, before capacity drops. `learning/moe_routed_shared_output_rms_ratio` compares branch outputs just before addition. The logger uses the suffix `_by_expert` for matrices and averages across experts for layer summaries.
+
+### Cost and verification
+
+Sampled steps can compile additional training programs on first use. Measure end-to-end time for the same number of useful tokens with the same checkpoint, data order, mesh and logging settings. Include probe and logging time, report compilation separately, and check peak memory. Replaying a small batch with identical RNG state helps check update parity on your hardware. Floating-point rounding can change when XLA compiles a different program.
+
 (aot-compilation)=
 
 ## Ahead of Time compilation (AOT)

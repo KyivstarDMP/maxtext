@@ -78,7 +78,7 @@ from maxtext.common.goodput import (
     record_goodput,
 )
 from maxtext.common.gcloud_stub import vertex_tensorboard_modules
-from maxtext.common import metric_logger
+from maxtext.common import metric_logger, moe_metrics
 from maxtext.common.metric_logger import record_activation_metrics
 from maxtext.experimental.lineage import lineage_adapter
 from maxtext.utils import exceptions
@@ -727,7 +727,60 @@ def _filter_shardings_for_tree(shardings_tree, target_tree):
   )
 
 
-def train_step(model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None):
+def _observe_routes(model: nnx.Module, sample: moe_metrics.Sample) -> None:
+  # Mark only the local graph being traced. The decoder's nested scans preserve static attributes.
+  for _, module in nnx.iter_graph(model):
+    if isinstance(module, moe.RoutedMoE):
+      module.diagnostic_sample = sample
+
+
+def _build_moe_probe(config, graph, initial_state, mesh, start_step):
+  """Cache the seed checkpoint's fixed-batch routing once, without advancing either data iterator."""
+  batch, cache = moe_metrics.reference_batch(config)
+  replicated = NamedSharding(mesh, jax.sharding.PartitionSpec())
+  input_sharding = sharding.get_input_data_sharding(config, mesh, rules=config.logical_axis_rules_for_eval)
+
+  def place(value, layout):
+    return jax.make_array_from_callback(value.shape, layout, lambda index: value[index])
+
+  def forward(state, inputs):
+    model = nnx.merge(graph, state, copy=True).model
+    _observe_routes(model, moe_metrics.Sample.REFERENCE)
+    model(
+        decoder_input_tokens=inputs["inputs"],
+        decoder_positions=inputs["inputs_position"],
+        decoder_segment_ids=inputs["inputs_segmentation"],
+        enable_dropout=False,
+    )
+    return moe_metrics.collect(nnx.pop(model, nnx.Intermediate).to_pure_dict(), moe_metrics.Sample.REFERENCE)
+
+  inputs = jax.tree.map(functools.partial(place, layout=input_sharding), batch)
+  if start_step:
+    reference = jax.tree.map(
+        functools.partial(place, layout=replicated), moe_metrics.load_reference(cache, config, batch)
+    )
+  else:
+    reference = jax.jit(forward, out_shardings=replicated)(initial_state, inputs)
+    if jax.process_index() == 0:
+      moe_metrics.save_reference(cache, jax.device_get(reference))
+
+  @functools.partial(jax.jit, out_shardings=replicated)
+  def compare(state, inputs, reference):
+    current = forward(state, inputs)
+    valid = inputs["inputs_segmentation"] != 0
+    result = moe_metrics.drift(reference, current, valid)
+    for name, mask in inputs.items():
+      if name.startswith("mask_"):
+        subset = moe_metrics.drift(reference, current, valid & mask)
+        result.update({f"{key}/{name[5:]}": value for key, value in subset.items()})
+    return result
+
+  return functools.partial(compare, inputs=inputs, reference=reference)
+
+
+def train_step(
+    model, config, state_mesh_shardings, params_shardings, state, data, dropout_rng=None, *, sample=moe_metrics.Sample.OFF
+):
   """Training step for the NNX model.
 
   Args:
@@ -738,6 +791,7 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     state: NNX pure State.
     data: Training data batch.
     dropout_rng: Unused for NNX (kept for jit signature parity).
+    sample: Static diagnostic groups requested for this step.
 
   Returns:
     new_state: Updated NNX pure State.
@@ -748,6 +802,8 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   # --- Per-path initialization ---
   input_state_leaves = jax.tree_util.tree_leaves(state) if config.moe_dropless_fallback == "step" else None
   state = nnx.merge(model, state)  # reconstruct TrainStateNNX
+  if sample:
+    _observe_routes(state.model, sample)
   loss_model, loss_params, loss_rng = state.model, None, None
   if params_shardings is None and (
       config.parameter_memory_host_offload or config.gradient_accumulation_steps > 1 or config.shard_optimizer_over_data
@@ -895,6 +951,10 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
   bias_metrics = {}
   # log_step_diagnostics: the updated router biases and this step's bias updates (see step_diagnostics).
   diag_bias_values, diag_bias_updates = [], []
+
+  if sample & moe_metrics.Sample.GRADIENT:
+    # Snapshot array references before NNX mutates variables in place. Reduce deltas inside the JIT.
+    old_weights = nnx.state(state.model, nnx.Param).to_pure_dict()
 
   if config.gradient_clipping_threshold > 0:
     grads = maxtext_utils.apply_gradient_clipping(raw_grads, None, config.gradient_clipping_threshold)
@@ -1076,6 +1136,19 @@ def train_step(model, config, state_mesh_shardings, params_shardings, state, dat
     metrics["scalar"]["learning/total_correct"] = aux["total_correct"].astype(jnp.float32)
   if "moe_dropped_frac" in aux:
     metrics["moe_dropped_frac"] = aux["moe_dropped_frac"]
+  if sample:
+    measurements = moe_metrics.collect(intermediate_outputs, sample)
+    if sample & moe_metrics.Sample.GRADIENT:
+      measurements.update(
+          moe_metrics.parameter_stats(
+              old_weights,
+              nnx.state(new_state.model, nnx.Param).to_pure_dict(),
+              raw_grads.to_pure_dict(),
+              config.param_scan_axis,
+              config.num_experts,
+          )
+      )
+    metrics["moe_sample"] = measurements
   if getattr(config, "record_internal_nn_metrics", False):
     record_activation_metrics(metrics, intermediate_outputs, config)
 
@@ -1209,6 +1282,10 @@ def training_loop_iteration(
 
   # Unpack immutable_data
   config = immutable_data["config"]  # for helpers
+  if "moe_programs" in jax_device_state:
+    sample = moe_metrics.sampling(config, step + 1)
+    if sample in jax_device_state["moe_programs"]:
+      p_train_step, p_train_step_dropless, p_train_step_first_phase = jax_device_state["moe_programs"][sample]
   if elastic_retry_cache is None:
     snapshotter = None
   else:
@@ -1285,6 +1362,9 @@ def training_loop_iteration(
   last_step_completion = datetime.datetime.now()
 
   completed_step = step + 1
+  if "moe_probe" in jax_device_state and completed_step % config.moe_reference_metrics_interval == 0:
+    with jax.set_mesh(mesh), logical_axis_rules(logical_axis_rules_for_eval):
+      metrics["moe_reference"] = jax_device_state["moe_probe"](state)
 
   checkpointing.maybe_save_checkpoint(checkpoint_manager, state, config, data_iterator, step)
   # Snapshot mode: copy the state and the data iterator position to host memory when due.
@@ -1643,6 +1723,8 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   # Jit the train and eval steps, or reuse the ones compiled by the previous elastic attempt. A pause/resume retry
   # comes back on the same slices, so the compiled programs still fit and the retrace, lowering and compile are
   # skipped. After a replica resize the cache has been emptied, so the steps are compiled again for the new mesh.
+  regular_sample = moe_metrics.sampling(config, 1)
+  regular_step = functools.partial(train_step, sample=regular_sample) if regular_sample else train_step
   p_train_step, p_eval_step = elastic_utils.get_or_build(
       elastic_retry_cache,
       "train_and_eval_step",
@@ -1653,7 +1735,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
           mesh,
           state,
           state_mesh_shardings,
-          train_step,
+          regular_step,
           eval_step,
           eval_data_iterator,
           params_shardings,
@@ -1679,7 +1761,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
         mesh,
         state,
         state_mesh_shardings,
-        train_step,
+        regular_step,
         eval_step=eval_step,
         eval_data_iterator=eval_data_iterator,
         params_shardings=params_shardings,
@@ -1693,7 +1775,7 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
         mesh,
         state,
         state_mesh_shardings,
-        train_step,
+        regular_step,
         params_shardings=params_shardings,
     )
 
@@ -1885,6 +1967,36 @@ def train_loop(config, recorder, state=None, elastic_retry_cache=None):
   _job_completed_gracefully = False
   te_moe_overflow_window = []
   try:
+    if config.moe_routing_metrics or config.moe_gradient_metrics:
+      # At most three extra lazy JITs per dispatch path. The original precompiled program
+      # handles ordinary steps. A replay uses the same sampling policy as its failed attempt.
+      programs = {}
+      periods = (config.moe_routing_metrics_interval, config.moe_gradient_metrics_interval)
+      for n in (*periods, periods[0] * periods[1]):
+        sample = moe_metrics.sampling(config, n)
+        if sample == regular_sample or sample in programs:
+          continue
+        programs[sample] = tuple(
+            train_utils.jit_train_step(
+                config,
+                graph,
+                state,
+                state_mesh_shardings,
+                data_sharding,
+                functools.partial(train_step, sample=sample),
+                params_shardings,
+                mesh=mesh,
+            )
+            if graph is not None
+            else None
+            for graph in (jit_model, jit_model_dropless, jit_model_first_phase)
+        )
+      jax_device_state["moe_programs"] = programs
+    if config.moe_reference_metrics:
+      with jax.set_mesh(mesh), logical_axis_rules(config.logical_axis_rules_for_eval):
+        jax_device_state["moe_probe"] = _build_moe_probe(
+            config, jit_model_eval if jit_model_eval is not None else jit_model, state, mesh, start_step
+        )
     train_utils.prepare_before_run_start(
         config,
         state,

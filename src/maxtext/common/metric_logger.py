@@ -26,6 +26,7 @@ import datetime
 import numpy as np
 
 import jax
+from maxtext.common import moe_metrics
 from maxtext.utils.globals import EPS
 from maxtext.common.gcloud_stub import mldiagnostics_modules
 from maxtext.common.gcloud_stub import workload_monitor
@@ -78,6 +79,8 @@ def step_diagnostics_text(scalars):
 def _prepare_metrics_for_json(metrics, step, run_name):
   """Converts metric dictionary into json supported types (e.g. float)"""
   metrics_dict = {val: float(metrics["scalar"][val]) for val in metrics["scalar"]}
+  for name, matrix in metrics.get("moe_matrices", {}).items():
+    metrics_dict[name] = matrix.tolist()
   metrics_dict["step"] = float(step)
   metrics_dict["run_name"] = run_name
   return metrics_dict
@@ -120,6 +123,11 @@ def _materialize_metric_scalars(metrics):
             scalar_targets.append((group_val, subkey))
             jax_values.append(subval)
 
+  for group in ("moe_sample", "moe_reference"):
+    for key, val in metrics.get(group, {}).items():
+      if _is_concrete_jax_array(val):
+        scalar_targets.append((metrics[group], key))
+        jax_values.append(val)
   if not jax_values:
     return
 
@@ -164,6 +172,7 @@ class MetricLogger:
   # Lazily resolved local CPU device for host-side LR schedule evaluation
   # (_UNSET: not yet queried; None: unavailable or disabled after fallback).
   _host_cpu_device = _UNSET
+  _moe_window: moe_metrics.Window | None = None
 
   def __init__(self, config, learning_rate_schedule, start_step=0):
     self.writer = max_utils.initialize_summary_writer(config.tensorboard_dir, config.run_name, config.enable_tensorboard)
@@ -217,6 +226,12 @@ class MetricLogger:
       if metric_type == "train" and "per_dataset" in metrics:
         self._expand_per_dataset_train(metrics, step)
       _materialize_metric_scalars(metrics)
+      if metric_type == "train" and ("moe_sample" in metrics or "moe_reference" in metrics):
+        if self._moe_window is None:
+          self._moe_window = moe_metrics.Window()
+      if metric_type == "train" and self._moe_window is not None:
+        flush = (step + 1) % self.config.moe_metrics_log_interval == 0 or step + 1 == self.config.steps
+        self._moe_window.expand(metrics, flush)
       self.log_metrics(metrics, step, metric_type)
 
       if self.config.enable_tensorboard and metric_type != "running_eval":
@@ -566,6 +581,9 @@ class MetricLogger:
         self.writer.add_scalar(metric_name, np.array(metrics["scalar"][metric_name]), step)
       for metric_name in metrics.get("scalars", []):
         self.writer.add_scalars(metric_name, metrics["scalars"][metric_name], step)
+      for name, matrix in metrics.get("moe_matrices", {}).items():
+        image = matrix / max(float(matrix.max()), 1e-30)
+        self.writer.add_image(name, image.astype(np.float32), step, dataformats="HW")
 
     if metric_type == "train":
       full_log = step % self.config.log_period == 0
@@ -589,6 +607,11 @@ class MetricLogger:
   def write_metrics_to_wandb(self, metrics, step, commit=None):
     """Write metrics to weights and biases (wandb)."""
     flat_metrics = {}
+    if metrics.get("moe_matrices"):
+      import wandb  # pylint: disable=import-outside-toplevel
+
+      for name, matrix in metrics["moe_matrices"].items():
+        flat_metrics[name] = wandb.Image(matrix.astype(np.float32))
     for key, val in metrics.get("scalar", {}).items():
       flat_metrics[key] = float(val)
     for key, val in metrics.get("scalars", {}).items():

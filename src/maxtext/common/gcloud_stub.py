@@ -580,6 +580,9 @@ class StubSummaryWriter:
   def add_histogram(self, *args, **kwargs):
     pass
 
+  def add_image(self, *args, **kwargs):
+    pass
+
   def flush(self):
     pass
 

@@ -703,6 +703,32 @@ class MetricLoggerHostMaterializationTest(unittest.TestCase):
     self.assertIn("lm_loss: 0.500", log_line)
     mock_tracked.assert_called_once()
 
+  def test_moe_samples_share_the_train_transfer_and_flush_on_final_step(self):
+    logger = self._make_logger()
+    logger.config.steps = 2
+    logger.config.moe_metrics_log_interval = 100
+    first = {
+        "scalar": {"learning/loss": jnp.float32(1.25)},
+        "moe_sample": {
+            "counts": jnp.array([[3, 1], [2, 2]]),
+            "drop": jnp.array([0.25, 0.0]),
+            "batches": jnp.ones(2),
+        },
+        "moe_reference": {"topk_overlap/uk": jnp.array([0.25, 0.75])},
+    }
+    last = {"scalar": {"learning/loss": 1.0}}
+    with mock.patch.object(logger, "log_metrics"), mock.patch("jax.device_get", wraps=jax.device_get) as transfer:
+      logger.write_metrics(first, 0)
+      logger.write_metrics(last, 1)
+    transfer.assert_called_once()
+    self.assertEqual(first["scalar"]["eval/moe_topk_overlap/uk"], 0.5)
+    self.assertNotIn("learning/moe_expert_load_cv", first["scalar"])
+    self.assertEqual(last["scalar"]["learning/moe_expert_load_cv"], 0.25)
+    self.assertEqual(last["scalar"]["learning/moe_expert_load_cv_worst_layer"], 0)
+    self.assertNotIn("learning/moe_topk_margin", last["scalar"])
+    serialized = metric_logger_module._prepare_metrics_for_json(last, 1, "test")
+    self.assertEqual(serialized["learning/moe_expert_token_counts"], [[3, 1], [2, 2]])
+
   def test_accumulate_eval_metrics_batches_device_get(self):
     logger = self._make_logger()
     eval_metrics = {
