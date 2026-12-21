@@ -26,6 +26,7 @@ import datetime
 import numpy as np
 
 import jax
+from jax.experimental import multihost_utils
 from maxtext.common import moe_metrics
 from maxtext.utils.globals import EPS
 from maxtext.common.gcloud_stub import mldiagnostics_modules
@@ -91,7 +92,7 @@ def _is_concrete_jax_array(val):
 
 
 def _materialize_metric_scalars(metrics):
-  """Transfers device-resident JAX metric scalars to host in a single batch.
+  """Batches local metric transfers and gathers distributed MoE summaries.
 
   On Pathways and multi-host setups, reading individual metric keys via float()
   or .item() triggers sequential device-to-host RPC round trips. Batching all
@@ -100,7 +101,7 @@ def _materialize_metric_scalars(metrics):
   compatibility.
 
   Args:
-    metrics: Metric dictionary containing optional "scalar" and "scalars" dicts.
+    metrics: Metric dictionary with optional scalar groups and compact MoE diagnostics.
   """
   if not metrics:
     return
@@ -124,8 +125,16 @@ def _materialize_metric_scalars(metrics):
             jax_values.append(subval)
 
   for group in ("moe_sample", "moe_reference"):
-    for key, val in metrics.get(group, {}).items():
-      if _is_concrete_jax_array(val):
+    # All hosts must issue collectives in the same order, before process-zero logging.
+    for key in sorted(metrics.get(group, {})):
+      val = metrics[group][key]
+      if not _is_concrete_jax_array(val):
+        continue
+      if not val.is_fully_addressable and not val.is_fully_replicated:
+        # Expert columns can remain FSDP-sharded. Gather only the reduced summary,
+        # preserving its global shape rather than stacking one copy per process.
+        metrics[group][key] = multihost_utils.process_allgather(val, tiled=True)
+      else:
         scalar_targets.append((metrics[group], key))
         jax_values.append(val)
   if not jax_values:
